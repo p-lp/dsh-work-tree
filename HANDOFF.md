@@ -1,0 +1,358 @@
+# AI HANDOFF — dsh-work-tree
+
+> **本文件写给下一个接手的 AI，不是给人读的。**
+> 读它就够开工，不必回翻对话历史。最后更新：2026-12-05 19:45（第 2 轮需求结束时）
+
+---
+
+## 0. 30 秒速览
+
+一个 **DeepSeek Harness (DSH) 客户端插件**，给用户提供一张**手工维护的节点画布**，用来记住"我正在做什么、接下来做什么"，避免分心后忘记主线。
+
+- 包名 `dsh-work-tree`，**一个只做 JSON 读写的 Host 插件 + 一个纯 React Client 插件**，无构建步骤
+- 装在 `desktop` profile，`link:` 方式指向工作区目录
+- 数据落在 `~/.dsh/worktree/worktree.json`
+- 用户是中文母语者，**所有 UI 文案、注释、文档一律中文**
+- **当前测试状态：`node tools/harness/test.cjs` → 52/52 全过，0 运行期错误**
+
+---
+
+## 1. 绝对约束（违反会让用户炸毛）
+
+| # | 约束 | 原因 |
+|---|---|---|
+| 1 | **禁止用 PowerShell 的 `-replace` / `Set-Content` 批量改源文件** | 曾把 UTF-8 中文写成乱码，整个 client.js 报废，只能整体重写 |
+| 2 | **单击 = 切换完成状态**，不是选中 | 用户明确纠正过一次 |
+| 3 | **不要加截止日期 / 优先级 / 标签 / 日历 / 看板** | 用户明确拒绝，说会变成任务管理器 |
+| 4 | **不要做自动记录、不要注册模型工具、不要读会话内容** | 定位就是纯手动。关联对话只存 id，不读对话正文 |
+| 5 | **改完必须跑 `tools/harness/test.cjs`**，全绿才算完 | 用户明确讨厌反复试错 |
+| 6 | **不要用 `createPortal` 渲染菜单** | React 事件委托绑在 root 容器，移出去后点击收不到 |
+| 7 | **不要给折叠/关联加新字段名而不改 `validateDoc`** | Host 会整份拒绝写入，前端表现为"保存失败" |
+
+---
+
+## 2. 文件地图
+
+```
+C:\MyData\Develop\AI_prj\DSH\工作树插件\
+├── PLAN.md                      # 初版设计（已过时，仅存档）
+├── HANDOFF.md                   # ← 本文件
+├── CHANGELOG.md                 # 需求 → 改动 的完整流水账
+├── work-tree/                   # ← 插件包本身（被 link 进 profile）
+│   ├── package.json             # 名称/版本/exports/dsh 声明（★ 含 client.inject）
+│   ├── cordis.patch.yml         # 插入 Loader 行
+│   ├── index.js                 # Host 半：webServer 路由 + 原子写 + 结构校验
+│   ├── client.js                # ★ Client 半：全部 UI（约 2280 行）
+│   ├── icon.svg
+│   ├── locale/{zh,en}.json      # 插件列表里的标题/描述
+│   └── docs/DETAIL.md           # 给用户看的说明
+└── tools/
+    ├── layout-test.cjs          # 纯 Node：坐标/包围盒 单元测试
+    ├── asar-*.cjs               # 读 app.asar 的只读探针（排查 DSH API 用）
+    └── harness/                 # ★ 浏览器自动化测试台
+        ├── index.html           # 假 ctx（含 sessions/uiWorkspace/workspaces）+ 内存 fetch
+        ├── test.cjs             # 交互回归（52 项断言，13 组）
+        └── debug-click.cjs      # 单击行为细查
+```
+
+---
+
+## 3. 架构
+
+### 3.1 两半
+
+**Host (`index.js`)** — 唯一职责是安全存盘
+- `ctx.inject(['webServer'])` → `webServer.register({kind:'prefix', path:'/dsh-work-tree', handler})`
+- **只有一个端点**：`GET/POST /dsh-work-tree/state`
+- 写入：`mkdirSync` → 备份 `.bak` → 写 `.tmp` → `renameSync`（原子）
+- 校验：`validateDoc()` 检查 schemaVersion / 树结构 / 父子一致 / **每节点只有一个父** / **根不能同时是子** / links 形状 / x,y 数值 / 规模上限；不合法整份拒绝
+- 损坏恢复：坏文件挪成 `.corrupt-<时间戳>`，以空文档继续
+- 并发：`rev` 版本号，不匹配返回 409
+- **不做的事情**：不注册模型工具，不读会话，不提供任何导航端点（导航在 client 侧做）
+
+**Client (`client.js`)** — 全部 UI
+- 入口三段注册，全部经 `ctx.slots.inject`（**必须**，直接 `register` 会因插槽未声明而失败）：
+  1. `sidebarRightTabs.register()` → 右栏页签类型，`kind: 'worktree'`
+  2. `sidebar.right.pane.tab` → 面板正文
+  3. `conversation.session.header.actions` → 会话头部按钮
+- 单文件、无 JSX，用 `h()` 手写。改完 `node --check` 即可，无需构建
+
+### 3.2 数据模型
+
+```jsonc
+{
+  "rev": 282,
+  "doc": {
+    "schemaVersion": 1,
+    "activeTreeId": "t...",
+    "trees": [{
+      "id": "t...", "name": "我的项目",
+      "roots": ["n1"],
+      "nodes": {
+        "n1": {
+          "id": "n1", "parent": null, "children": ["n2"],
+          "text": "改简历\n分三版：技术/产品/管理",   // ★ 可含 \n，多行
+          "done": false, "collapsed": false,        // ★ collapsed = 折叠子树
+          "x": 200, "y": 60,                        // 节点中心坐标
+          "links": [                                // ★ 关联的对话
+            { "id": "session-uuid", "title": "工作树插件开发",
+              "workspace": "C:\\...\\工作树插件", "workspaceName": "工作树插件",
+              "updatedAt": 1796... }
+          ],
+          "createdAt": 1796...
+        }
+      },
+      "focusId": "n1", "stack": [], "updatedAt": 1796...,
+      "origin": { "treeId": "t...", "nodeId": "n1" }   // ★ 仅"另存为新树"产生的树有
+    }]
+  }
+}
+```
+
+- `x/y` 是**节点中心**像素坐标，用户自由摆放
+- `text` 允许 `\n`；宽度按最长行算（有上限），高度按折行数算
+- `links` 是可选数组；只有 `id` 是强制的，其余是显示用的快照
+- 老数据无坐标时，`ensurePositions()` 用 `tidyPositions()` 兜一次初始布局
+- `stack` 是历史遗留字段（早期 push/pop 模型），**现在无人使用，可留可删**
+
+### 3.3 关键实现点
+
+| 机制 | 位置 | 说明 |
+|---|---|---|
+| `commit(mutator)` | client | **所有改动的唯一入口**：clone → mutate → 记撤销 → 排 350ms 防抖保存 |
+| 撤销栈 | `undoRef` | 保留 60 步，`Ctrl+Z` |
+| 坐标拖动 | `dragRef` + window mousemove/mouseup | 拖整个子树（`collectSubtree`） |
+| 画布平移 | `panRef` + `panning` state | 空白处按住拖 |
+| 缩放 | canvas 上 **non-passive** wheel 监听 | 必须以光标为中心 |
+| 右键菜单 | `menu` state + 原生 `document` click 捕获 | 见 §4.3 |
+| **折叠** | `hiddenSet(tree)` | 任一祖先 `collapsed` ⇒ 该节点不渲染，也不参与 `boundsOf` |
+| **子树高亮** | `selectedSubtree` memo | 选中节点的全部后代加 `.sub` 类（浅蓝底） |
+| **另存为新树** | `extractSubtree(rootId)` | 深拷子树 → 平移坐标 → push 新 tree → 切过去；**原树不动** |
+| **从主树分离** | `detachSubtree(id)` | parent 置 null + 加进 roots；**不删任何节点** |
+| **关联对话读取** | `readSessionRows()` | `ctx.get('sessions').list.getSnapshot()` → 过滤 → 排序 |
+| **关联对话跳转** | `openSession(id)` | `ctx.get('uiWorkspace').openSession(id)`，同步，需 try/catch |
+| 尺寸计算 | `nodeSize(node)` | 返回 `{w,h,rows}`，宽度按最长行，高度按折行数 |
+
+### 3.4 节点尺寸与换行（重要）
+
+节点**不用 CSS 自动撑高**，而是 JS 预估尺寸后写死 `width/height`，因为：
+- 连线是 SVG，必须知道节点边界才能算连接点
+- `boundsOf`/铺满/自动排版都依赖确定的尺寸
+
+所以有一整套**字宽估算**：`charW()`（CJK 全角 = 字号，其余 = 0.56×字号）→ `textWidth()` → `wrapCount(line, avail)` → `nodeSize()`。
+
+`MAX_ROWS = 8`，超过就裁掉（`overflow:hidden`）。
+
+**如果改了字体/字号，必须同步改 `FONT` / `LINE_H` / `PAD_X` / `PAD_Y`，否则文字会溢出或留白。**
+
+---
+
+## 4. 血泪踩坑记录（务必读，别再踩）
+
+### 4.1 插槽注册必须走 `inject`
+直接 `ctx.slots.register({name:'sidebar.panellist'})` 会在插槽声明前执行 → 抛错 → **整个客户端插件静默失效**（页面上什么都不出现，控制台无红字）。
+
+```js
+ctx.slots.inject('sidebar.right.pane.tab', () =>
+  ctx.slots.register({ name: 'sidebar.right.pane.tab', key: PKG_ID }, WorkTreeBody))
+```
+
+### 4.2 删除失效的真凶：`collectSubtree` 少传参数
+```js
+// 错误：out 是 undefined，第一行 out.push 就崩
+for (const gone of collectSubtree(t, id)) delete t.nodes[gone]
+// 正确：
+for (const gone of collectSubtree(t, id, [])) delete t.nodes[gone]
+```
+**教训：菜单不弹 ≠ 事件问题。先看堆栈。** 这个问题被误判成事件绑定的锅，白改了 3 轮。
+
+### 4.3 菜单的三次错误尝试（都失败）
+1. `onClick` + window mousedown 关闭 → 原生监听先于合成事件，菜单先被卸载，click 落空
+2. `createPortal` 到 body → React 事件委托绑在 root 容器，移出后 click 收不到
+3. `onMouseDown` 直接触发 → 方向对，但当时真凶是 4.2
+
+**当前有效方案**：菜单项只写 `data-act` / `data-session` / `data-open` / `data-unlink`，由 `document.addEventListener('click', fn, true)` 捕获阶段派发。**不要改回去。**
+
+### 4.4 ★ 菜单背景透明的真凶：CSS 变量作用域
+菜单是 `.wt-root` 的**兄弟节点**（必须在 DOM 顶层才能盖住画布），但主题变量原来只声明在 `.wt-root` 上 ⇒ `.wt-menu` 里所有 `var(--wt-panel)` 全部失效 ⇒ 背景色变成透明。
+
+**修复方式**：变量声明改成 `.wt-root,.wt-menu{ --wt-*: ... }`，两边各声明一份。
+
+**这是本轮唯一一个"看起来是设计问题、其实是 bug"的坑。以后任何渲染在 `.wt-root` 之外的元素都要自己带一份变量。**
+
+### 4.5 右键菜单最后一层关闭判断
+```js
+const onDown = (e) => {
+  if (e.target.closest('.wt-menu')) return   // 点在菜单里不关
+  setMenu(null)
+}
+```
+
+### 4.6 中文编码
+PowerShell 的 `Set-Content` / `-replace` 默认不是 UTF-8，会把中文写成乱码。**改因此只用 `edit` / `write` 工具。**
+
+### 4.7 双击进编辑：测试要用 `clickCount: 2`
+用 `page.mouse.click(x,y)` 连点两次**不会**被浏览器识别成 dblclick。必须：
+```js
+await page.mouse.click(x, y, { clickCount: 1 })
+await page.mouse.click(x, y, { clickCount: 2 })
+```
+
+### 4.8 `bottom:-9px` 的按钮中心在节点底边**上方** 0.5px
+`bottom:-9px` + 高 17px ⇒ 中心 = 底边 + (17/2 - 9) = 底边 - 0.5。
+测试断言不能写"中心 > 底边"，要写"中心 ≥ 底边 - 2"。这类几何断言先算清楚再写。
+
+---
+
+## 5. DSH API 事实（已实测，别重新研究）
+
+### 5.1 列会话 / 拿标题 —— Client 侧
+```js
+const svc = ctx.get('sessions')            // 不需要写在 inject 里
+const snap = svc.list.getSnapshot()        // { ids: [], byId: {}, phase, projectionsBySession }
+const row = snap.byId[id]
+// SessionSummary: { id, title?, displayTitle, cwd?, parentId?, origin?, running, blank, updatedAt }
+const off = svc.list.subscribe(fn)         // 有变化回调；返回取消函数
+await svc.refresh()                        // 主动拉一次
+```
+**过滤规则（照抄侧栏）**：丢掉 `row.blank`、`row.origin === 'subagent'`、在 `workspaces.list.getSnapshot().archivedSessionIds` 里的。
+**排序**：`byId[].updatedAt` 倒序（Host 给的是 createdAt 倒序，不是你要的）。
+
+### 5.2 打开/切换到某个会话 —— Client 侧
+```js
+ctx.get('uiWorkspace').openSession(sessionId)   // 同步，返回 void
+```
+- **会抛错**：id 未知/已删除时（内部 `sessions.retain` → `resolveTarget` throws `unknown session`）⇒ 必须 try/catch
+- 降级链：`uiWorkspace.openSession` → `workspaces.openSession`（后者在当前版本不存在，属防御）
+- **没有 URL 深链接**：DSH 是纯 SPA，无 hash 路由、无 pushState、无 query 参数。不要试图构造 URL。
+- **Host 侧做不到导航**：没有任何"打开会话"的 HTTP 端点
+
+### 5.3 `require()` 能拿到什么（client 插件）
+白名单 11 个：`react`、`react/jsx-runtime`、`react-dom`、`react-dom/client`、`@deepseek-ai/cordis`、`zod`、`@tanstack/react-virtual`、`@deepseek-ai/dsh-client-store`、`@deepseek-ai/dsh-client-ui-slots`、`@deepseek-ai/dsh-client-ui-primitives`、`@deepseek-ai/dsh-client-ui-dockkit`。
+
+`react-dom` 建议 try/catch 包起来（有插件装了防御，说明实际环境可能拿不到）。
+
+### 5.4 会话数据在磁盘上（备查，当前实现未使用）
+- 日志：`~/.dsh/sessions/<projectKey>/<sessionId>/session.v4.jsonl.zstd`
+- **投影缓存**（含 cwd + title，全量仅 ~400KB）：`~/.dsh/storages/session_projcache/sessions/<id>.json`
+  - 结构：`{ version: 7, record: { identity: { cwd, createdAt, formatVersion }, rows: { title: {ver,seq,val}, sessionListMetadata: {val:{blank,lastPromptAt}} } } }`
+- workspace 记账：`~/.dsh/storages/workspace.json`（**只含 21/56 个会话，不能当全量清单**）
+- ⚠️ **多帧 zstd**：`zlib.zstdDecompressSync(整个文件)` 只解第一帧。要全文必须自己扫帧边界（逻辑见 `dsh-session-persistence-jsonl/src/zstd.ts:48-104`）
+- ⚠️ **目录名有损**：`projectKey` 把连续分隔符塌成一个 `-` 且截断 251 字符，**不能从目录名精确还原 cwd**
+
+---
+
+## 6. 测试工作流
+
+### 6.1 快速自检（每次改完必跑）
+```powershell
+node --check work-tree/client.js
+node --check work-tree/index.js
+node tools/layout-test.cjs
+```
+
+### 6.2 完整交互回归（交付前必跑）
+```powershell
+node tools/harness/test.cjs
+```
+用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **52 项断言，13 组**：
+
+1. 单击切完成 / 再点取消
+2. 无勾选圈 / 无顶部垃圾桶
+3. 悬停显示 ＋ × 折叠按钮（含几何断言：折叠钮水平居中、贴下边缘、是减号）
+4. 折叠 / 展开子树（节点数变化 + `collapsed` 落库 + 按钮变 `+`）
+5. 选中高亮整棵子树（1 个 `.sel` + 其余全部 `.sub`）
+6. 右键菜单背景不透明（3 层叠加 + `--wt-panel` 可解析 + alpha = 1）
+7. 以它为根另存为新工作树（树数 +1、新树根正确、节点数正确、原树不变、自动切换）
+8. 从主树分离（变根、parent 清空、数据不丢）
+9. 关联对话（列出会话、过滤 blank、写入节点）
+10. 蓝色色块（最右侧、蓝渐变、点击触发跳转、目标 id 正确）
+11. 节点内文字换行（textarea、Shift+Enter 插 `\n`、提交保留、`pre-wrap` 渲染、节点变高）
+12. 拖动仍可用
+13. Ctrl+Z 撤销
+
+**首次运行需先装依赖**（已装好，若重装机器）：
+```powershell
+cd tools\harness
+cmd /c "npm init -y"
+cmd /c "npm install puppeteer-core@23.11.1 react@18.3.1 react-dom@18.3.1 --no-audit --no-fund"
+```
+
+### 6.3 Host 校验单元测试（改了 `validateDoc` 必跑）
+临时脚本 `$env:TEMP\validate-test.cjs`：把 `validateDoc` 从源码里 eval 出来，验证
+- 现有真实数据通过
+- 带换行/折叠/links 的节点通过
+- 父节点不存在、根也是子节点、links 缺 id、links 不是数组 → 全部被拒
+
+### 6.4 安装到 profile
+```
+plugin_manager action=install_bundle target=<绝对路径>\work-tree
+```
+已装过要先 `remove_bundle`（target `dsh-work-tree`），否则报 `already-installed`。
+
+装完验证端点：
+```powershell
+Invoke-WebRequest -Uri 'http://127.0.0.1:2498/dsh-work-tree/state' -UseBasicParsing
+```
+
+**注意**：`remove_bundle` 偶发报 `HMR transactions cannot be nested`，这是 profile 热重载卡住，**让用户完全退出 DSH 再开**即可，不要反复重试。
+
+### 6.5 无法连接用户浏览器
+用户的 DSH 没开 `--remote-debugging-port`，**外部工具连不进渲染进程**。想看用户端报错，只能让用户复制控制台文本，或者用 6.2 的本地复现。
+
+### 6.6 读 app.asar 的方法
+```powershell
+$env:ELECTRON_RUN_AS_NODE='1'
+& 'C:\Users\sharkTony\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe' script.cjs
+```
+原生 `ls`/`cat`/`grep`、PATH 里的 node、`Get-ChildItem` **都读不了 asar**。
+
+---
+
+## 7. 当前状态（截至 2026-12-05 19:45）
+
+### 已实现
+- 右栏页签面板，可展开/收回，不遮对话
+- 节点自由拖拽定位（坐标持久化，拖父节点带整棵子树）
+- 画布：滚轮缩放、空白拖拽平移、铺满、全屏展开、自动排版
+- 节点：单击切完成（灰蓝 ↔ 淡绿发光，无删除线、无对勾）
+- 节点：**多行文字**（Shift+Enter 换行，裸 Enter 提交，节点按行数自动变高）
+- 悬停节点：右下 `＋` 新建下级、右上 `×` 删除、**正下方 `−` 折叠**
+- 折叠：折叠态按钮变 `+` 且常显，悬停显示被藏起来的数量
+- 右键菜单：编辑 / 新建下级 / 新建同级 / 切换完成 / **折叠展开** / **关联对话…** / **管理关联** / **以它为根另存为新工作树** / **从主树分离** / 删除
+- 选中节点：自己 `.sel` 蓝框，**整棵后代 `.sub` 浅蓝高亮**
+- 关联对话：菜单列出所有真实会话（已过滤空/子代理/归档），点一下写进节点
+- 关联色块：节点**最右侧**蓝色渐变竖条，点它 `uiWorkspace.openSession()` 直接跳转；多个关联时右上角显示数字
+- 多项目：顶部下拉自绘菜单，切换/新建/重命名
+- 撤销 `Ctrl+Z`、防抖保存、版本冲突提示
+
+### 未实现 / 已知缺口
+- **拖拽改父节点**（把节点拖到另一节点上认父）—— 用户提过"可以考虑"
+- 节点文字超过 8 行被裁掉（`MAX_ROWS`），无滚动/展开
+- 关联多个对话时，点色块**只跳第 1 个**；要选别的得走右键「管理关联」
+- 「管理关联」里取消关联的 `×` 点击区较小，且依赖 `data-unlink` 冒泡
+- 只有中文 UI（locale 有 en.json 但 UI 未接 i18n）
+- `stack` 字段是死数据，未清理
+- 无搜索 / 过滤已完成
+
+---
+
+## 8. 下一步建议
+
+按用户历史偏好排序：
+1. **拖拽改父节点**（用户明显想要"图"的感觉）
+2. 多关联对话的选择器（现在只能跳第 1 个）
+3. 搜索 / 过滤
+4. 清理 `stack` 死字段
+
+---
+
+## 9. 与用户协作的正确姿势
+
+- **他要的是"能记住我在干什么"，不是任务管理系统**。任何"帮你自动整理"的提议都会被拒
+- 他提需求很具体，但会用"你懂么"之类的口语，**要复述确认再动手**
+- **他会在同一条消息里纠正你之前理解错的细节**（例如"折叠按钮应该在正下方，不是右侧"）。看到这种纠正，先改，不要辩解
+- 他讨厌反复试错。**改一次要对一次**，用测试台兜底
+- 他会说"你自己看吧"——意思是让你自己去查，不是让你再问一遍
+- 他会主动提出"可以分给多个智能体并行做"。研究型任务（查 DSH API）非常适合并行 subagent
+- 每次改动后同步更新 `CHANGELOG.md`

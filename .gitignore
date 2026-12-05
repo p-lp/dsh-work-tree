@@ -1,0 +1,38 @@
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 构建产物 / 缓存
+dist/
+.turbo/
+*.tsbuildinfo
+
+# 打包发布产物
+*.tgz
+*.zip
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+.cache/
+tmp/
+.tmp/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 测试产物
+tools/harness/screenshots/
+tools/harness/*.png
+!tools/harness/expected/*.png
+
+# 本地探针脚本（读 app.asar 用的临时脚本，不进仓库）
+tools/asar-*.cjs
+
+# 注意：以下必须提交
+#   ref/            —— DSH API 研究资料，HANDOFF 里引用它
+#   work-tree/docs/ —— 用户文档

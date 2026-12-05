@@ -1,0 +1,6 @@
+# dsh-work-tree 的 bundle patch：把插件行插入 profile 名单。
+# Host 半（exports "."）在共享 webserver 上注册 /dsh-work-tree 路由；
+# dsh.client 声明的 exports "./client" 在 Web 端注册「工作树」右栏页签与会话头部按钮。
+- insert:
+    - id: work-tree
+      name: dsh-work-tree

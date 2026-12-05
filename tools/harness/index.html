@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>work-tree harness</title>
+<style>
+  html,body{margin:0;height:100%;background:#1b1c1f;color:#e6e6e9;
+    font-family:"Microsoft YaHei",system-ui,sans-serif}
+  #box{width:520px;height:420px;border:1px solid #333;overflow:hidden}
+</style>
+</head>
+<body>
+<div id="box"></div>
+<script>
+  // 测试台：把插件 fetch 指向内存，避免依赖 Host。
+  window.__LOG__ = [];
+  const mem = {
+    rev: 0,
+    doc: {
+      schemaVersion: 1,
+      activeTreeId: 't1',
+      trees: [{
+        id: 't1',
+        name: '测试项目',
+        roots: ['n1'],
+        nodes: {
+          n1: { id:'n1', parent:null, children:['n2','n3'], text:'根节点', done:false, x:200, y:60 },
+          n2: { id:'n2', parent:'n1', children:[], text:'子节点 A', done:false, x:80, y:150 },
+          n3: { id:'n3', parent:'n1', children:[], text:'子节点 B', done:false, x:320, y:150 },
+        },
+        focusId: 'n1',
+        stack: [],
+        updatedAt: Date.now(),
+      }],
+    },
+  };
+  window.__mem__ = mem;
+
+  const origFetch = window.fetch;
+  window.fetch = async (url, opts) => {
+    if (String(url).indexOf('/dsh-work-tree/state') === -1) return origFetch(url, opts);
+    if (!opts || opts.method !== 'POST') {
+      return new Response(JSON.stringify({ ok:true, rev: mem.rev, doc: mem.doc }), {
+        status:200, headers:{'content-type':'application/json'} });
+    }
+    const body = JSON.parse(opts.body);
+    if (body.rev !== mem.rev) {
+      return new Response(JSON.stringify({ ok:false, error:'版本冲突', rev:mem.rev, doc:mem.doc }),
+        { status:409, headers:{'content-type':'application/json'} });
+    }
+    mem.rev += 1;
+    mem.doc = body.doc;
+    window.__LOG__.push('SAVE rev=' + mem.rev + ' nodes=' +
+      Object.keys(mem.doc.trees[0].nodes).length);
+    return new Response(JSON.stringify({ ok:true, rev:mem.rev }), {
+      status:200, headers:{'content-type':'application/json'} });
+  };
+
+  // 最小 React + 模块加载器垫片
+  window.__REACT__ = window.__REACT_SRC__ || '';
+  window.__REACTDOM__ = window.__REACTDOM_SRC__ || '';
+  window.__boot__ = function (React, ReactDOM, clientSource) {    const factories = {};
+    window.__ModuleLoader__ = {
+      load({ id, factory }) { factories[id] = factory; },
+    };
+    const mods = { 'react': React, 'react-dom': ReactDOM };
+    const require = (name) => {
+      if (mods[name]) return mods[name];
+      throw new Error('module not registered: ' + name);
+    };
+    (0, eval)(clientSource);
+    const factory = factories['dsh-work-tree'];
+    const plugin = factory(require);
+
+    // 捕获报错
+    window.__ERRORS__ = [];
+    window.addEventListener('error', (e) => window.__ERRORS__.push(
+      String(e.message) + '\nSTACK: ' + (e.error && e.error.stack ? e.error.stack : '(no stack)')));
+    window.addEventListener('unhandledrejection', (e) => window.__ERRORS__.push(
+      'reject: ' + e.reason + '\nSTACK: ' + (e.reason && e.reason.stack ? e.reason.stack : '')));
+
+    // 假的 sessions / workspaces / uiWorkspace 服务，用来测「关联对话」
+    const sessionRows = {
+      ids: ['s1', 's2', 's3'],
+      byId: {
+        s1: { id: 's1', title: '工作树插件开发', displayTitle: '工作树插件开发',
+              cwd: 'C:\\MyData\\Develop\\AI_prj\\DSH\\工作树插件', blank: false,
+              running: false, updatedAt: 3000 },
+        s2: { id: 's2', title: '余额插件', displayTitle: '余额插件',
+              cwd: 'C:\\MyData\\Develop\\余额插件', blank: false,
+              running: false, updatedAt: 2000 },
+        s3: { id: 's3', title: '空会话', displayTitle: '空会话',
+              cwd: 'C:\\x', blank: true, running: false, updatedAt: 1000 },
+      },
+      phase: 'ready',
+    };
+    window.__OPENED__ = [];
+    window.__sessionSubs__ = [];
+    window.__sessionsSvc__ = {
+      list: {
+        getSnapshot: () => sessionRows,
+        subscribe(fn) { window.__sessionSubs__.push(fn); return () => {}; },
+      },
+      refresh: async () => {},
+    };
+    window.__uiWorkspace__ = {
+      openSession(id) {
+        if (id === 'gone') throw new Error('sessions.retain: unknown session gone');
+        window.__OPENED__.push(id);
+      },
+    };
+
+    // 一个假的 ctx，把注册到的组件抓出来直接渲染
+    let component = null;
+    const ctx = {
+      effect(fn) { try { fn() } catch (e) { window.__ERRORS__.push('effect: ' + e.message) } },
+      get(name) {
+        if (name === 'sessions') return window.__sessionsSvc__;
+        if (name === 'uiWorkspace') return window.__uiWorkspace__;
+        if (name === 'workspaces') return { list: { getSnapshot: () => ({ archivedSessionIds: [] }) } };
+        return null;
+      },
+      slots: {
+        inject(name, cb) { cb() },
+        register(opts, Comp) {
+          if (opts.name === 'sidebar.right.pane.tab') component = Comp;
+          return () => {};
+        },
+      },
+      sidebarRightTabs: { register() { return () => {} } },
+    };
+    try {
+      plugin.apply(ctx);
+    } catch (e) {
+      window.__ERRORS__.push('apply: ' + e.message);
+    }
+    window.__COMPONENT__ = component;
+    return !!component;
+  };
+</script>
+</body>
+</html>

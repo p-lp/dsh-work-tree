@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Work tree",
+    "description": "A hand-maintained project memory tree: main lines grow downward, side quests branch off in place, and one key brings you back. All data stays on this machine.",
+    "detail": "docs/DETAIL.md"
+  }
+}

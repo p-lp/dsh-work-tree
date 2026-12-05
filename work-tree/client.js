@@ -18,7 +18,8 @@ window.__ModuleLoader__.load({
 
     const NODE_H = 32 // 单行节点的最小高度
     const MIN_W = 96
-    const MAX_W = 210
+    // 不做自动折行，所以宽度上限要放宽一些，否则一行长文字会被裁得太狠
+    const MAX_W = 320
     const FONT = 13
     const LINE_H = 18 // 每行文字占的高度
     const PAD_X = 10 // 节点左右内边距
@@ -65,42 +66,24 @@ window.__ModuleLoader__.load({
       return String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n')
     }
 
-    /** 在 width 宽度内这一行会折成几行（估算，不量 DOM）。 */
-    function wrapCount(line, avail) {
-      const s = String(line)
-      if (!s) return 1
-      let rows = 1
-      let cur = 0
-      for (const ch of s) {
-        const w = charW(ch.codePointAt(0))
-        if (cur + w > avail && cur > 0) {
-          rows += 1
-          cur = w
-        } else {
-          cur += w
-        }
-      }
-      return rows
-    }
-
     function hasLinks(node) {
       return Boolean(node && Array.isArray(node.links) && node.links.length)
     }
 
     /**
-     * 节点的尺寸。宽度按最长的一行算（有上限），高度按折行后的行数算。
-     * 有横向关联对话块时，右侧预留它的位置。
+     * 节点的尺寸。
+     *
+     * **不做自动折行**：一行就是一行，换行完全由用户自己敲 \n 决定
+     * （CSS 用 white-space:pre，见 .wt-label）。
+     * 所以宽度 = 最长那一行的估算宽度，超过 MAX_W 就夹住并裁掉尾部。
+     * 高度 = 显式行数 × 行高。
      */
     function nodeSize(node) {
-      const raw = node ? node.text : ''
-      const lines = textLines(raw)
+      const lines = textLines(node ? node.text : '')
       const longest = lines.reduce((m, line) => Math.max(m, textWidth(line)), 0)
       const reserve = hasLinks(node) ? LINK_W : 0
       const w = clamp(Math.round(longest) + PAD_X * 2 + 10 + reserve, MIN_W, MAX_W)
-      const avail = Math.max(24, w - PAD_X * 2 - reserve)
-      let rows = 0
-      for (const line of lines) rows += wrapCount(line, avail)
-      rows = clamp(rows, 1, MAX_ROWS)
+      const rows = clamp(lines.length, 1, MAX_ROWS)
       const h = Math.max(NODE_H, rows * LINE_H + PAD_Y * 2)
       return { w, h, rows }
     }
@@ -528,9 +511,10 @@ window.__ModuleLoader__.load({
       '.wt-node.empty{color:var(--wt-dim);font-style:italic}',
       '.wt-node.dragging{box-shadow:0 8px 20px rgba(0,0,0,.22);opacity:.95;',
       '  cursor:grabbing;z-index:5}',
-      /* 多行文字：不限 white-space，超出行数上限才裁 */
+      /* 多行文字：行由用户自己敲 \n 决定，不自动折行。
+         超出行数上限才裁。白色-space:pre ⇒ 一行就是一行，宽度不够就裁尾部。 */
       '.wt-label{flex:1;min-width:0;overflow:hidden;line-height:18px;',
-      '  white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}',
+      '  white-space:pre}',
       /* 折叠按钮：跟 ＋ / × 一样悬浮，位置在节点正下方 */
       '.wt-fold{position:absolute;left:50%;bottom:-9px;transform:translateX(-50%) scale(.85);',
       '  width:17px;height:17px;border-radius:50%;cursor:pointer;z-index:6;opacity:0;',

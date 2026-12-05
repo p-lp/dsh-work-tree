@@ -25,9 +25,11 @@
 | 2 | **单击 = 切换完成状态**，不是选中 | 用户明确纠正过一次 |
 | 3 | **不要加截止日期 / 优先级 / 标签 / 日历 / 看板** | 用户明确拒绝，说会变成任务管理器 |
 | 4 | **不要做自动记录、不要注册模型工具、不要读会话内容** | 定位就是纯手动。关联对话只存 id，不读对话正文 |
-| 5 | **改完必须跑 `tools/harness/test.cjs`**，全绿才算完 | 用户明确讨厌反复试错 |
+| 5 | **改完必须跑 `tools/harness/test.cjs` + `tools/layout-test.cjs`**，全绿才算完 | 用户明确讨厌反复试错 |
 | 6 | **不要用 `createPortal` 渲染菜单** | React 事件委托绑在 root 容器，移出去后点击收不到 |
 | 7 | **不要给折叠/关联加新字段名而不改 `validateDoc`** | Host 会整份拒绝写入，前端表现为"保存失败" |
+| 8 | **不要加自动折行**（`pre-wrap` / `overflow-wrap` / `word-break`） | 用户说「我显然可以手动换行，自动换行重复了」 |
+| 9 | **每次改动必须走 git 提交**，一个需求一个 commit | 用户要求有版本历史，防止改坏后找不到备份 |
 
 ---
 
@@ -139,8 +141,14 @@ C:\MyData\Develop\AI_prj\DSH\工作树插件\
 - 连线是 SVG，必须知道节点边界才能算连接点
 - `boundsOf`/铺满/自动排版都依赖确定的尺寸
 
-所以有一整套**字宽估算**：`charW()`（CJK 全角 = 字号，其余 = 0.56×字号）→ `textWidth()` → `wrapCount(line, avail)` → `nodeSize()`。
+**★ 不做自动折行**（用户明确要求：换行完全手动）。
+- 一行就是一行，只认 `\n`。CSS 是 `white-space:pre`
+- **绝不能加** `overflow-wrap:anywhere` / `word-break:break-word` / `white-space:pre-wrap` —— 用户说重复了
+- 宽度 = 最长那一行的估算宽度，超过 `MAX_W` 夹住并**裁掉尾部**（悬停 title 可看全）
+- 高度 = 显式行数 × `LINE_H`
+- `MAX_W = 320`（比自动折行时代宽，因为不折行时窄上限会裁掉太多字）
 
+字宽估算链：`charW()`（CJK 全角 = 字号，其余 = 0.56×字号）→ `textWidth()` → `nodeSize()`。
 `MAX_ROWS = 8`，超过就裁掉（`overflow:hidden`）。
 
 **如果改了字体/字号，必须同步改 `FONT` / `LINE_H` / `PAD_X` / `PAD_Y`，否则文字会溢出或留白。**
@@ -244,6 +252,36 @@ ctx.get('uiWorkspace').openSession(sessionId)   // 同步，返回 void
 
 ## 6. 测试工作流
 
+### 6.0 Git 工作流（★ 用户明确要求，必须遵守）
+
+仓库根 = `C:\MyData\Develop\AI_prj\DSH\工作树插件`，分支 `main`。
+
+**每次改动的固定节奏**：
+```powershell
+git status                      # 1. 先看改了什么
+node --check work-tree/client.js   # 2. 语法
+node tools/layout-test.cjs         # 3. 单元测试
+node tools/harness/test.cjs        # 4. 交互回归，必须全绿
+git add -A && git commit -m "..."  # 5. 提交
+plugin_manager remove_bundle/install_bundle   # 6. 安装
+```
+
+**为什么**：用户要的是「改坏了能回滚」「最后能打包发布」。
+一个需求一个 commit，commit message 用中文，写清「为什么」不只是「改了什么」。
+
+**回滚命令**（改坏了先回滚，别硬改）：
+```powershell
+git log --oneline               # 找目标 commit
+git checkout -- .               # 丢弃工作区未提交改动
+git revert <sha>                # 撤销某个已提交的改动（保留历史）
+git reset --hard <sha>          # 强制回到某版本（慎用，会丢历史）
+```
+
+**`.gitignore` 已排除**：`node_modules/`（42MB）、`*.log`、`tools/asar-*.cjs`（临时探针脚本）。
+**`ref/` 要保留**：DSH API 研究资料，HANDOFF 引用它。
+
+**未提交的临时文件**：`tools/harness/run.cjs`、`debug-click.cjs` 是历史调试脚本，已在仓库里，保留即可。
+
 ### 6.1 快速自检（每次改完必跑）
 ```powershell
 node --check work-tree/client.js
@@ -255,7 +293,7 @@ node tools/layout-test.cjs
 ```powershell
 node tools/harness/test.cjs
 ```
-用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **52 项断言，13 组**：
+用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **55 项断言，13 组**：
 
 1. 单击切完成 / 再点取消
 2. 无勾选圈 / 无顶部垃圾桶
@@ -267,7 +305,7 @@ node tools/harness/test.cjs
 8. 从主树分离（变根、parent 清空、数据不丢）
 9. 关联对话（列出会话、过滤 blank、写入节点）
 10. 蓝色色块（最右侧、蓝渐变、点击触发跳转、目标 id 正确）
-11. 节点内文字换行（textarea、Shift+Enter 插 `\n`、提交保留、`pre-wrap` 渲染、节点变高）
+11. 节点内文字换行（textarea、Shift+Enter 插 `\n`、提交保留、**`white-space:pre` 且无自动折行**、节点变高）
 12. 拖动仍可用
 13. Ctrl+Z 撤销
 
@@ -329,11 +367,13 @@ $env:ELECTRON_RUN_AS_NODE='1'
 ### 未实现 / 已知缺口
 - **拖拽改父节点**（把节点拖到另一节点上认父）—— 用户提过"可以考虑"
 - 节点文字超过 8 行被裁掉（`MAX_ROWS`），无滚动/展开
+- **一行文字太长会被裁掉尾部**（因为不做自动折行，MAX_W 夹住后 `overflow:hidden`）
 - 关联多个对话时，点色块**只跳第 1 个**；要选别的得走右键「管理关联」
 - 「管理关联」里取消关联的 `×` 点击区较小，且依赖 `data-unlink` 冒泡
 - 只有中文 UI（locale 有 en.json 但 UI 未接 i18n）
 - `stack` 字段是死数据，未清理
 - 无搜索 / 过滤已完成
+- 未做打包发布（`npm pack` / 插件市场）—— 用户提过"最后完全改完之后还能做成插件发布"
 
 ---
 

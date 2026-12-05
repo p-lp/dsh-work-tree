@@ -49,7 +49,6 @@ const code = [
   sliceFunction('charW'),
   sliceFunction('textWidth'),
   sliceFunction('textLines'),
-  sliceFunction('wrapCount'),
   sliceFunction('hasLinks'),
   sliceFunction('nodeSize'),
   sliceFunction('nodeWidth'),
@@ -61,7 +60,7 @@ const code = [
   sliceFunction('hiddenSet'),
   sliceFunction('boundsOf'),
   `module.exports = { tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
-    textWidth, wrapCount, collectSubtree, countDescendants, isDone,
+    textWidth, collectSubtree, countDescendants, isDone,
     NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS, FONT }`,
 ].join('\n')
 
@@ -70,7 +69,7 @@ new Function('module', code)(sandbox.module)
 const M = sandbox.module.exports
 const {
   tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
-  textWidth, wrapCount, collectSubtree, countDescendants, isDone,
+  textWidth, collectSubtree, countDescendants, isDone,
   NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS,
 } = M
 
@@ -174,9 +173,18 @@ const many = nodeSize({ text: new Array(20).fill('行').join('\n') })
 check(many.rows === MAX_ROWS, '超长文本行数应夹到 ' + MAX_ROWS + '（实得 ' + many.rows + '）')
 check(many.h <= MAX_ROWS * LINE_H + 20, '超高节点高度失控（' + many.h + '）')
 
-// 12. 显式换行优先于自动折行
+// 12. 不做自动折行：一行长文字就是一行（宽度夹到上限，不折行）
 const longLine = nodeSize({ text: '这是一段很长很长很长很长很长很长的文字会被自动折行' })
-check(longLine.rows > 1, '超宽单行应被自动折行（实得 ' + longLine.rows + ' 行）')
+check(longLine.rows === 1, '超宽单行不应被拆成多行（实得 ' + longLine.rows + ' 行）')
+check(longLine.w === MAX_W, '超宽单行宽度应夹到 MAX_W（实得 ' + longLine.w + '）')
+check(longLine.h === NODE_H, '超宽单行高度应保持单行高度（实得 ' + longLine.h + '）')
+
+// 12b. 宽度上限必须比旧值宽 —— 不折行时窄上限会裁掉太多字
+check(MAX_W >= 300, '不折行模式下 MAX_W 应放宽（实得 ' + MAX_W + '）')
+
+// 12c. 只有显式 \n 才会增加行数
+check(nodeSize({ text: 'aaa\nbbb\nccc' }).rows === 3, '显式 3 行应得到 3 行')
+check(nodeSize({ text: 'aaa bbb ccc ddd eee fff ggg hhh' }).rows === 1, '空格不应产生换行')
 
 // 13. 有 links 的节点要更宽（给右侧色块留位置）
 // 注意：文字太短时会被 MIN_W 夹住，两种情况同宽 —— 所以这里用中等长度的文字，
@@ -235,8 +243,6 @@ check(collectSubtree(foldTree, 'r1', []).length > 0, '不传 out 也不应崩')
 // 17. 字宽估算：中文比英文宽
 check(textWidth('中文') > textWidth('ab'), '等长中文应比英文宽')
 check(textWidth('中文') === 26, '两个中文字应等于 2×字号（实得 ' + textWidth('中文') + '）')
-check(wrapCount('', 100) === 1, '空行进 wrapCount 应算 1 行')
-check(wrapCount('a', 100) === 1, '短短一行应算 1 行')
 
 console.log('bounds', b)
 console.log('')

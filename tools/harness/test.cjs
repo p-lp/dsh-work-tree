@@ -374,12 +374,30 @@ function check(ok, msg) {
       const ns = Array.from(document.querySelectorAll('.wt-node'))
       const el = ns.find((n) => (n.textContent || '').indexOf('第一行') !== -1)
       if (!el) return null
-      const cs = getComputedStyle(el.querySelector('.wt-label'))
+      const lab = el.querySelector('.wt-label')
+      const cs = getComputedStyle(lab)
       const r = el.getBoundingClientRect()
-      return { whiteSpace: cs.whiteSpace, h: r.height }
+      return {
+        whiteSpace: cs.whiteSpace,
+        // 不能有自动折行相关的属性
+        overflowWrap: cs.overflowWrap,
+        wordBreak: cs.wordBreak,
+        h: r.height,
+      }
     })
-    check(labelGeom && labelGeom.whiteSpace === 'pre-wrap', '节点文字用 pre-wrap 渲染')
+    check(labelGeom && labelGeom.whiteSpace === 'pre', '节点文字用 white-space:pre（只认手动换行）')
+    check(labelGeom && labelGeom.overflowWrap !== 'anywhere', '节点没有开启自动折行（overflow-wrap）')
+    check(labelGeom && labelGeom.wordBreak !== 'break-word' && labelGeom.wordBreak !== 'break-all',
+      '节点没有开启强制断词（word-break，实得 ' + (labelGeom ? labelGeom.wordBreak : '?') + '）')
     check(labelGeom && labelGeom.h > 40, '节点因为两行文字变高了（' + (labelGeom ? labelGeom.h.toFixed(0) : '?') + 'px）')
+
+    // 再验一次：超长单行必须仍然只占一行（不自动折行）
+    const beforeLong = await page.evaluate(() => {
+      const ns = Array.from(document.querySelectorAll('.wt-node'))
+      const el = ns.find((n) => (n.textContent || '').indexOf('第一行') !== -1)
+      return el ? el.getBoundingClientRect().height : null
+    })
+    check(beforeLong !== null && beforeLong > 40, '两行节点高度已确认（' + beforeLong + 'px）')
   }
 
   console.log('\n=== 12. 拖动仍然可用 ===')

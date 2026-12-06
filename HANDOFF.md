@@ -83,7 +83,7 @@ C:\MyData\Develop\AI_prj\DSH\工作树插件\
 
 ```jsonc
 {
-  "rev": 282,
+  "rev": 415,
   "doc": {
     "schemaVersion": 1,
     "activeTreeId": "t...",
@@ -105,37 +105,68 @@ C:\MyData\Develop\AI_prj\DSH\工作树插件\
         }
       },
       "focusId": "n1", "stack": [], "updatedAt": 1796...,
-      "origin": { "treeId": "t...", "nodeId": "n1" }   // ★ 仅"另存为新树"产生的树有
+
+      // ★ 可选：分级 —— 这棵树挂在哪棵树下面（下拉框里的缩进层级）
+      "parentTreeId": "t...",
+
+      // ★ 可选：镜像 —— 这棵树与源树的某节点双向同步
+      "mirror": { "treeId": "t...", "nodeId": "n1" }
     }]
   }
 }
 ```
 
 - `x/y` 是**节点中心**像素坐标，用户自由摆放
-- `text` 允许 `\n`；宽度按最长行算（有上限），高度按折行数算
+- `text` 允许 `\n`；宽度按最长行算（有上限），高度按行数算
 - `links` 是可选数组；只有 `id` 是强制的，其余是显示用的快照
+- `parentTreeId` / `mirror` 都是可选的，老数据没有也照常工作
 - 老数据无坐标时，`ensurePositions()` 用 `tidyPositions()` 兜一次初始布局
 - `stack` 是历史遗留字段（早期 push/pop 模型），**现在无人使用，可留可删**
 
-### 3.3 关键实现点
+### 3.3 镜像同步（★ 最需要理解的设计）
+
+「另存为新工作树」不是拷贝完就分家，而是建立**镜像**：
+
+```jsonc
+mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
+```
+
+**不变式**：镜像树的节点集合 === 源树中以 `nodeId` 为根的子树，**节点 id 相同**，镜像树那个根节点的 `parent` 为 `null`。
+
+因为 id 相同，同步只需要「把改动的一侧推给另一侧」：
+- 源树改了 → `pourSubtreeInto(source, rootId, mirror, null)` + `mirror.roots = [rootId]`
+- 镜像树改了 → `pourSubtreeInto(mirror, rootId, source, 源里的 parent)`
+
+**坐标不在同步范围内**，刻意保留每棵树各自的摆放自由。
+
+**例外处理**：
+- 源树里的根节点被删 → 镜像解除（`mirror = null`），数据留着变成独立树
+- 同步是**派生的**，不进撤销栈（撤销一次整体回退）
+
+`commit()` 每次都会跑 `syncMirrors(next, changedTreeId)`，`changedTreeId` 取 `options.treeId || next.activeTreeId`。
+
+### 3.4 关键实现点
 
 | 机制 | 位置 | 说明 |
 |---|---|---|
-| `commit(mutator)` | client | **所有改动的唯一入口**：clone → mutate → 记撤销 → 排 350ms 防抖保存 |
-| 撤销栈 | `undoRef` | 保留 60 步，`Ctrl+Z` |
+| `commit(mutator, options)` | client | **所有改动的唯一入口**：clone → mutate → **镜像同步** → 记撤销 → 排 350ms 防抖保存 |
+| 撤销栈 | `undoRef` | 存 `{doc, label}`，保留 60 步，`Ctrl+Z`，**document 级监听** |
 | 坐标拖动 | `dragRef` + window mousemove/mouseup | 拖整个子树（`collectSubtree`） |
 | 画布平移 | `panRef` + `panning` state | 空白处按住拖 |
 | 缩放 | canvas 上 **non-passive** wheel 监听 | 必须以光标为中心 |
 | 右键菜单 | `menu` state + 原生 `document` click 捕获 | 见 §4.3 |
 | **折叠** | `hiddenSet(tree)` | 任一祖先 `collapsed` ⇒ 该节点不渲染，也不参与 `boundsOf` |
 | **子树高亮** | `selectedSubtree` memo | 选中节点的全部后代加 `.sub` 类（浅蓝底） |
-| **另存为新树** | `extractSubtree(rootId)` | 深拷子树 → 平移坐标 → push 新 tree → 切过去；**原树不动** |
+| **另存+镜像** | `extractSubtree(rootId)` | 深拷子树 → 建 mirror + parentTreeId |
 | **从主树分离** | `detachSubtree(id)` | parent 置 null + 加进 roots；**不删任何节点** |
+| **整树合并** | `mergeTreeInto(treeId)` | 复制源树全部节点进当前树（换新 id），源树归入分级 |
+| **跨树复制/粘贴** | `copySubtree` / `pasteSubtree` | 内存剪贴板；粘贴时全部换新 id |
+| **工作树分级** | `flattenTrees` / `descendantTreeIds` | 下拉框缩进显示，防成环 |
 | **关联对话读取** | `readSessionRows()` | `ctx.get('sessions').list.getSnapshot()` → 过滤 → 排序 |
 | **关联对话跳转** | `openSession(id)` | `ctx.get('uiWorkspace').openSession(id)`，同步，需 try/catch |
-| 尺寸计算 | `nodeSize(node)` | 返回 `{w,h,rows}`，宽度按最长行，高度按折行数 |
+| 尺寸计算 | `nodeSize(node)` | 返回 `{w,h,rows}`，宽度按最长行，高度按行数 |
 
-### 3.4 节点尺寸与换行（重要）
+### 3.5 节点尺寸与换行（重要）
 
 节点**不用 CSS 自动撑高**，而是 JS 预估尺寸后写死 `width/height`，因为：
 - 连线是 SVG，必须知道节点边界才能算连接点
@@ -209,6 +240,38 @@ await page.mouse.click(x, y, { clickCount: 2 })
 ### 4.8 `bottom:-9px` 的按钮中心在节点底边**上方** 0.5px
 `bottom:-9px` + 高 17px ⇒ 中心 = 底边 + (17/2 - 9) = 底边 - 0.5。
 测试断言不能写"中心 > 底边"，要写"中心 ≥ 底边 - 2"。这类几何断言先算清楚再写。
+
+### 4.9 ★ Ctrl+Z 不生效的真凶：键盘监听挂在画布 div 上
+```js
+// 错误：只有画布持焦点才收得到
+h('div', { className:'wt-canvas', tabIndex:0, onKeyDown }, ...)
+```
+用户点过工具栏按钮、输入框、菜单之后焦点就跑了，keydown 根本不到画布，所以 **Ctrl+Z 看起来完全没反应**。
+
+**正确做法**：`document.addEventListener('keydown', fn, false)`，在 `useEffect` 里注册/卸载。
+但要排除输入框（`INPUT`/`TEXTAREA`/`contentEditable`），否则会和文字编辑抢键。
+
+### 4.10 ★ 菜单里多个同 act 的行会互相顶掉
+```js
+// 错误：key 和 data-act 用一个值
+menuRow('moveTreeTo', ...)  // 渲染 3 行「归到某树」
+```
+React 的 `key` 重复时只保留第一行，**后面的行点不到**。
+修复：`key` 用 `act + '#' + 自增序号`，`data-act` 保持原值。
+
+### 4.11 ★ `data-tree` 是「切树」的专属属性，别拿去当别的用途
+菜单点击派发里，第一个判断就是 `if (item.getAttribute('data-tree'))` → 切树 + `return`。
+如果某个菜单行（比如「把树归到 X 下」）也用了 `data-tree` 存目标 id，**会被切树分支截胡**，永远走不到自己的处理逻辑。
+修复：换个属性名（用 `data-move-tree`）。
+
+### 4.12 测试里不要重新挂 React root
+```js
+// 错误
+host.innerHTML = ''; root.render(...)
+```
+组件里注册了 `document` 级监听和 `keepMounted` 订阅，重挂会导致
+`NotFoundError: Failed to execute 'removeChild'`，并让后续所有交互静默失效。
+**切树要走界面下拉**（`switchTo()` 辅助函数），不要直接改内存 + 重挂。
 
 ---
 
@@ -293,7 +356,7 @@ node tools/layout-test.cjs
 ```powershell
 node tools/harness/test.cjs
 ```
-用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **55 项断言，13 组**：
+用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **95 项断言，19 组**：
 
 1. 单击切完成 / 再点取消
 2. 无勾选圈 / 无顶部垃圾桶
@@ -304,10 +367,23 @@ node tools/harness/test.cjs
 7. 以它为根另存为新工作树（树数 +1、新树根正确、节点数正确、原树不变、自动切换）
 8. 从主树分离（变根、parent 清空、数据不丢）
 9. 关联对话（列出会话、过滤 blank、写入节点）
-10. 蓝色色块（最右侧、蓝渐变、点击触发跳转、目标 id 正确）
+10. 关联对话按钮（最右侧、**聊天气泡 svg 图标**不是纯色块、圆角、悬停变色、点击触发跳转、目标 id 正确）
 11. 节点内文字换行（textarea、Shift+Enter 插 `\n`、提交保留、**`white-space:pre` 且无自动折行**、节点变高）
 12. 拖动仍可用
-13. Ctrl+Z 撤销
+13. **撤销（焦点在工具栏按钮 / body 上都要生效）**
+14. 连续撤销超出栈深度不崩
+15. **工作树分级**（下拉缩进、`▾` 箭头、`parentTreeId` 落库）
+16. **下拉框右键菜单**（重命名/删除/调整层级/合并全部存在且能执行）
+17. **跨树复制粘贴**（剪贴板提示条、挂到目标节点下、源树不变）
+18. **镜像双向同步**（源→镜像、镜像→源）
+19. **整树合并**（节点变多、内容在、源树归入分级）
+
+**测试台数据结构**（`tools/harness/index.html`）：
+- `t1 测试项目`：n1 → n2, n3（主测试树）
+- `t2 第二棵树`：m1（测跨树粘贴）
+- `t3 第三棵树`：p1 → p2（测合并）
+- 假 `sessions` 服务：s1/s2 可选，s3 是 blank（应被过滤）
+- `switchTo(treeId)` 辅助函数：**走界面下拉切树**，不要重挂 React root（见 §4.12）
 
 **首次运行需先装依赖**（已装好，若重装机器）：
 ```powershell
@@ -360,7 +436,7 @@ $env:ELECTRON_RUN_AS_NODE='1'
 - 右键菜单：编辑 / 新建下级 / 新建同级 / 切换完成 / **折叠展开** / **关联对话…** / **管理关联** / **以它为根另存为新工作树** / **从主树分离** / 删除
 - 选中节点：自己 `.sel` 蓝框，**整棵后代 `.sub` 浅蓝高亮**
 - 关联对话：菜单列出所有真实会话（已过滤空/子代理/归档），点一下写进节点
-- 关联色块：节点**最右侧**蓝色渐变竖条，点它 `uiWorkspace.openSession()` 直接跳转；多个关联时右上角显示数字
+- 关联对话按钮：节点**最右侧**的圆角小按钮，里面是**聊天气泡图标**（不是纯色块），悬停变蓝，点它 `uiWorkspace.openSession()` 直接跳转；多个关联时右上角显示数字
 - 多项目：顶部下拉自绘菜单，切换/新建/重命名
 - 撤销 `Ctrl+Z`、防抖保存、版本冲突提示
 

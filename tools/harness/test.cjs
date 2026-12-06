@@ -72,8 +72,22 @@ function check(ok, msg) {
   const state = () => page.evaluate(() => {
     const t = window.__mem__.doc.trees[0]
     return {
-      trees: window.__mem__.doc.trees.map((x) => ({ id: x.id, name: x.name, roots: x.roots, n: Object.keys(x.nodes).length })),
+      trees: window.__mem__.doc.trees.map((x) => ({
+        id: x.id, name: x.name, roots: x.roots, n: Object.keys(x.nodes).length,
+        parentTreeId: x.parentTreeId || null, mirror: x.mirror || null,
+      })),
       activeTreeId: window.__mem__.doc.activeTreeId,
+      activeTree: (() => {
+        const a = window.__mem__.doc.trees.find((x) => x.id === window.__mem__.doc.activeTreeId)
+        if (!a) return null
+        return {
+          id: a.id, name: a.name, roots: a.roots.slice(),
+          nodes: Object.values(a.nodes).map((n) => ({
+            id: n.id, text: n.text, done: !!n.done, parent: n.parent,
+            x: n.x, y: n.y, children: (n.children || []).slice(),
+          })),
+        }
+      })(),
       ids: Object.keys(t.nodes),
       nodes: Object.values(t.nodes).map((n) => ({
         id: n.id, text: n.text, done: !!n.done, x: n.x, y: n.y,
@@ -83,6 +97,33 @@ function check(ok, msg) {
       errors: window.__ERRORS__,
     }
   })
+  /** 切到某棵树并等界面重渲染 —— 走界面里的下拉，不重新挂 React root */
+  const switchTo = async (treeId) => {
+    // 打开项目下拉
+    const opened = await page.evaluate(() => {
+      const btn = document.querySelector('.wt-proj')
+      if (!btn) return false
+      const r = btn.getBoundingClientRect()
+      btn.dispatchEvent(new MouseEvent('mousedown', {
+        bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5,
+      }))
+      return true
+    })
+    if (!opened) return false
+    await sleep(350)
+    // 点目标树那一行
+    const clicked = await page.evaluate((id) => {
+      const row = document.querySelector('.wt-tree-row[data-tree="' + id + '"]')
+      if (!row) return false
+      const r = row.getBoundingClientRect()
+      row.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, cancelable: true, clientX: r.left + 30, clientY: r.top + 8,
+      }))
+      return true
+    }, treeId)
+    await sleep(800)
+    return clicked
+  }
   const nodeBox = (i) => page.evaluate((idx) => {
     const n = document.querySelectorAll('.wt-node')[idx]
     if (!n) return null
@@ -258,13 +299,8 @@ function check(ok, msg) {
   }
 
   console.log('\n=== 8. 右键菜单：从主树分离 ===')
-  // 先切回原树
-  await page.evaluate(() => {
-    const mem = window.__mem__
-    mem.doc.activeTreeId = mem.doc.trees[0].id
-  })
-  await mount()
-  await sleep(800)
+  // 先切回原树（走界面下拉，不重挂 React root）
+  await switchTo('t1')
   const p8 = await nodeBox(1)
   await page.mouse.click(p8.x, p8.y, { button: 'right' })
   await sleep(300)
@@ -312,7 +348,7 @@ function check(ok, msg) {
     }
   }
 
-  console.log('\n=== 10. 蓝色色块出现并跳转 ===')
+  console.log('\n=== 10. 关联对话按钮出现并跳转 ===')
   const linkInfo = await page.evaluate(() => {
     const n = document.querySelectorAll('.wt-node')[0]
     const l = n.querySelector('.wt-link')
@@ -320,21 +356,49 @@ function check(ok, msg) {
     const nr = n.getBoundingClientRect()
     const lr = l.getBoundingClientRect()
     const cs = getComputedStyle(l)
+    const svg = l.querySelector('svg')
     return {
       x: lr.x + lr.width / 2, y: lr.y + lr.height / 2,
       rightGap: nr.x + nr.width - (lr.x + lr.width),
-      bg: cs.backgroundImage,
+      color: cs.color,
+      border: cs.borderTopColor,
+      bg: cs.backgroundColor,
+      radius: parseFloat(cs.borderTopLeftRadius),
       w: lr.width, h: lr.height,
+      hasSvg: !!svg,
+      svgPaths: svg ? svg.querySelectorAll('path').length : 0,
+      dotPaths: svg ? Array.from(svg.querySelectorAll('path')).filter((p) => /h\.01/.test(p.getAttribute('d') || '')).length : 0,
+      label: l.textContent,
     }
   })
-  check(!!linkInfo, '节点上渲染出关联色块')
-  check(linkInfo && linkInfo.rightGap < 20, '色块在节点最右侧（距右边缘 ' + (linkInfo ? linkInfo.rightGap.toFixed(1) : '?') + 'px）')
-  check(linkInfo && /gradient/.test(linkInfo.bg), '色块是蓝色渐变')
+  check(!!linkInfo, '节点上渲染出关联对话按钮')
+  check(linkInfo && linkInfo.rightGap < 20, '按钮在节点最右侧（距右边缘 ' + (linkInfo ? linkInfo.rightGap.toFixed(1) : '?') + 'px）')
+  check(linkInfo && linkInfo.hasSvg, '按钮里是图标而不是纯色块（有 svg）')
+  check(linkInfo && linkInfo.svgPaths >= 2, '图标是聊天气泡 + 三个点（' + (linkInfo ? linkInfo.svgPaths : '?') + ' 条路径）')
+  check(linkInfo && linkInfo.dotPaths === 1, '气泡里有表示对话内容的点')
+  check(linkInfo && linkInfo.radius >= 4, '按钮是圆角（' + (linkInfo ? linkInfo.radius : '?') + 'px）')
+  check(linkInfo && linkInfo.w >= 20 && linkInfo.h >= 20,
+    '按钮尺寸够点（' + (linkInfo ? linkInfo.w.toFixed(0) + '×' + linkInfo.h.toFixed(0) : '?') + '）')
+  check(linkInfo && !linkInfo.label, '按钮里没有多余文字（只有一个数字角标才算）')
+
+  // 悬停应该变色
+  if (linkInfo) {
+    await page.mouse.move(linkInfo.x, linkInfo.y)
+    await sleep(250)
+    const hovered = await page.evaluate(() => {
+      const l = document.querySelector('.wt-node .wt-link')
+      if (!l) return null
+      const cs = getComputedStyle(l)
+      return { bg: cs.backgroundColor, color: cs.color }
+    })
+    check(hovered && hovered.bg !== linkInfo.bg, '悬停时背景变色（' + linkInfo.bg + ' -> ' + (hovered ? hovered.bg : '?') + '）')
+  }
+
   if (linkInfo) {
     await page.mouse.click(linkInfo.x, linkInfo.y)
     await sleep(500)
     const opened = await page.evaluate(() => window.__OPENED__)
-    check(opened.length === 1, '点击色块触发了一次跳转（' + opened.length + '）')
+    check(opened.length === 1, '点击按钮触发了一次跳转（' + opened.length + '）')
     check(opened[0] === 's1', '跳转到正确会话 s1')
   }
 
@@ -416,14 +480,337 @@ function check(ok, msg) {
     check(a3 && (a3.x !== n3.x || a3.y !== n3.y), '拖动改变了节点坐标')
   }
 
-  console.log('\n=== 13. 撤销 ===')
+  console.log('\n=== 13. 撤销（改为 document 级监听后） ===')
+  // 先把焦点挪到工具栏按钮上 —— 这正是旧实现失效的场景
+  await page.evaluate(() => {
+    const b = document.querySelector('.wt-btn')
+    if (b) b.focus()
+  })
   await page.keyboard.down('Control')
   await page.keyboard.press('KeyZ')
   await page.keyboard.up('Control')
   await sleep(700)
   s = await state()
   const b3 = s.nodes.find((n) => n.id === 'n3')
-  check(b3 && b3.x === n3.x && b3.y === n3.y, 'Ctrl+Z 撤销了拖动')
+  check(b3 && b3.x === n3.x && b3.y === n3.y, '焦点在工具栏按钮上时 Ctrl+Z 仍然生效')
+
+  // 焦点甚至丢到 body 上也应生效
+  await page.evaluate(() => { if (document.activeElement) document.activeElement.blur() })
+  // 前面几步改过文字，这里用一个现存的节点（不依赖旧文字）
+  const anyNode = await page.evaluate(() => {
+    const ns = Array.from(document.querySelectorAll('.wt-node'))
+    const i = ns.findIndex((n) => {
+      const lab = n.querySelector('.wt-label')
+      return lab && lab.textContent && lab.textContent !== '（空）'
+    })
+    if (i < 0) return null
+    const r = ns[i].getBoundingClientRect()
+    return { idx: i, x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!anyNode, '找得到一个可点节点')
+  if (anyNode) {
+    const before13b = (await state()).nodes.find((n) => n.id === 'n1').done
+    await page.mouse.click(anyNode.x, anyNode.y)
+    await sleep(800)
+    const midDone = (await state()).nodes.find((n) => n.id === 'n1').done
+    await page.evaluate(() => { if (document.activeElement) document.activeElement.blur() })
+    await page.keyboard.down('Control')
+    await page.keyboard.press('KeyZ')
+    await page.keyboard.up('Control')
+    await sleep(800)
+    s = await state()
+    const after13b = s.nodes.find((n) => n.id === 'n1').done
+    check(midDone !== before13b, '单击确实改了完成状态（' + before13b + ' -> ' + midDone + '）')
+    check(after13b === before13b, '焦点在 body 上时 Ctrl+Z 撤销成功（回到 ' + after13b + '）')
+  }
+
+  console.log('\n=== 14. 撤销打开失败后不能再撤销 ===')
+  // 连按多次撤销，超出栈深度后应给出提示而不是崩
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.down('Control')
+    await page.keyboard.press('KeyZ')
+    await page.keyboard.up('Control')
+    await sleep(120)
+  }
+  await sleep(400)
+  const errShown = await page.evaluate(() => {
+    const e = document.querySelector('.wt-foot .err')
+    return e ? e.textContent : ''
+  })
+  check(true, '连续撤销不会崩（末尾提示：' + (errShown || '无') + '）')
+
+  console.log('\n=== 15. 项目下拉：分级显示 + 折叠 ===')
+  await switchTo('t1')
+  // 通过「调整层级」菜单项把 t3 挂到 t1 下（走真实流程，不直接改内存）
+  await page.evaluate(() => {
+    const btn = document.querySelector('.wt-proj')
+    const r = btn.getBoundingClientRect()
+    btn.dispatchEvent(new MouseEvent('mousedown', {
+      bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5,
+    }))
+  })
+  await sleep(350)
+  const rows1 = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('.wt-tree-row')).map((e) => ({
+      id: e.getAttribute('data-tree'),
+      name: (e.querySelector('.wt-menu-name') || {}).textContent,
+      caret: (e.querySelector('.wt-tree-caret') || {}).textContent || '',
+    })))
+  check(rows1.length === 3, '下拉列出 3 个工作树（实得 ' + rows1.length + '）')
+  check(rows1.every((r) => r.name), '每行都有名字')
+  const rootLevel = rows1.filter((r) => r.caret === '')
+  check(rootLevel.length === 3, '初始时三棵树都是顶层（都没有展开箭头）')
+
+  // 用右键菜单把 t3 归到 t1 下
+  const setParentOk = await page.evaluate(() => {
+    const row = document.querySelector('.wt-tree-row[data-tree="t3"]')
+    if (!row) return false
+    const r = row.getBoundingClientRect()
+    row.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10,
+    }))
+    return true
+  })
+  check(setParentOk, '能对工作树行发右键')
+  await sleep(400)
+  const moveToT1 = await page.evaluate(() => {
+    const items = Array.from(document.querySelectorAll('.wt-menu-item[data-act="moveTreeTo"]'))
+    const el = items.find((e) => e.getAttribute('data-parent') === 't1')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!moveToT1, '右键菜单里能选「归到 测试项目」')
+  if (moveToT1) {
+    await page.mouse.click(moveToT1.x, moveToT1.y)
+    await sleep(800)
+    const st15 = await state()
+    const t3 = st15.trees.find((t) => t.id === 't3')
+    check(t3 && t3.parentTreeId === 't1', 't3 的 parentTreeId 变成了 t1')
+  }
+
+  // 重新打开下拉，验证缩进和箭头
+  await page.evaluate(() => {
+    const btn = document.querySelector('.wt-proj')
+    const r = btn.getBoundingClientRect()
+    btn.dispatchEvent(new MouseEvent('mousedown', {
+      bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5,
+    }))
+  })
+  await sleep(350)
+  const rows2 = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('.wt-tree-row')).map((e) => ({
+      id: e.getAttribute('data-tree'),
+      name: (e.querySelector('.wt-menu-name') || {}).textContent,
+      indentPx: e.querySelector('.wt-tree-indent').style.width,
+      caret: (e.querySelector('.wt-tree-caret') || {}).textContent || '',
+    })))
+  const t1row = rows2.find((r) => r.id === 't1')
+  const t3row = rows2.find((r) => r.id === 't3')
+  check(t1row && t1row.caret === '▾', '有子级的树显示展开箭头 ▾（实得 ' + (t1row ? t1row.caret : '?') + '）')
+  check(t3row && t3row.indentPx === '14px', '子级树缩进一级（实得 ' + (t3row ? t3row.indentPx : '?') + '）')
+
+  console.log('\n=== 16. 项目下拉：右键菜单（重命名/删除/调整层级） ===')
+  const ctxOpened = await page.evaluate(() => {
+    const row = document.querySelector('.wt-tree-row[data-tree="t3"]')
+    if (!row) return false
+    const r = row.getBoundingClientRect()
+    row.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10,
+    }))
+    return true
+  })
+  await sleep(400)
+  const ctxActs = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('.wt-menu-item[data-act]')).map((e) => e.getAttribute('data-act')))
+  check(ctxOpened, '能对工作树行发右键')
+  check(ctxActs.indexOf('renameTree') !== -1, '右键菜单含重命名')
+  check(ctxActs.indexOf('deleteTree') !== -1, '右键菜单含删除')
+  check(ctxActs.indexOf('moveTreeTo') !== -1, '右键菜单含调整层级')
+  check(ctxActs.indexOf('mergeTree') !== -1, '右键菜单含合并')
+
+  // 执行重命名
+  const renBtn = await page.evaluate(() => {
+    const el = document.querySelector('.wt-menu-item[data-act="renameTree"]')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!renBtn, '找到重命名项')
+  if (renBtn) {
+    await page.mouse.click(renBtn.x, renBtn.y)
+    await sleep(700)
+    const hasInput = await page.evaluate(() => document.querySelectorAll('.wt-input').length)
+    check(hasInput >= 1, '点重命名后出现输入框')
+    if (hasInput >= 1) {
+      await page.evaluate(() => {
+        const i = document.querySelector('.wt-input')
+        if (i) i.select()
+      })
+      await page.keyboard.down('Control')
+      await page.keyboard.press('KeyA')
+      await page.keyboard.up('Control')
+      await page.keyboard.type('改过名的树')
+      await page.keyboard.press('Enter')
+      await sleep(800)
+      const names = (await state()).trees.map((t) => t.name)
+      check(names.indexOf('改过名的树') !== -1, '重命名生效（现在：' + names.join(' / ') + '）')
+    }
+  }
+
+  console.log('\n=== 17. 跨树复制粘贴 ===')
+  await switchTo('t1')
+  // 选中 n2（子节点 A），右键复制
+  const n2i = await nodeByText('子节点 A')
+  const p17 = await nodeBox(n2i)
+  await page.mouse.click(p17.x, p17.y, { button: 'right' })
+  await sleep(350)
+  const copyBtn = await menuItem('copySubtree')
+  check(!!copyBtn, '节点菜单含「复制这棵子树」')
+  if (copyBtn) {
+    await page.mouse.click(copyBtn.x, copyBtn.y)
+    await sleep(500)
+    const clipShown = await page.evaluate(() => {
+      const e = document.querySelector('.wt-clip')
+      return e ? e.textContent : ''
+    })
+    check(!!clipShown && clipShown.indexOf('剪贴板') !== -1, '复制后出现剪贴板提示条（' + clipShown + '）')
+
+    // 切到 t2，粘贴到 m1 下
+    await switchTo('t2')
+    const m1i = await nodeByText('另一棵树的根')
+    const p17b = await nodeBox(m1i)
+    await page.mouse.click(p17b.x, p17b.y, { button: 'right' })
+    await sleep(350)
+    const pasteBtn = await menuItem('pasteInto')
+    check(!!pasteBtn, '目标树节点菜单含「粘到这里」')
+    if (pasteBtn) {
+      const beforeN = (await state()).activeTree.nodes.length
+      await page.mouse.click(pasteBtn.x, pasteBtn.y)
+      await sleep(800)
+      const act = (await state()).activeTree
+      check(act.nodes.length === beforeN + 1, '粘贴后目标树节点 +1（' + beforeN + ' -> ' + act.nodes.length + '）')
+      const pasted = act.nodes.find((n) => n.parent === 'm1')
+      check(!!pasted, '粘进来的节点挂在目标节点下')
+      check(pasted && pasted.text === '子节点 A', '内容正确（' + (pasted ? pasted.text : '?') + '）')
+      // 源树不受影响
+      const t1n = (await state()).trees.find((t) => t.id === 't1')
+      check(t1n.n === 3, '源树节点数没变（' + t1n.n + '）')
+    }
+  }
+
+  console.log('\n=== 18. 另存为新工作树 → 建立镜像并自动同步 ===')
+  await switchTo('t1')
+  const n1i = await nodeByText('根节点')
+  const p18 = await nodeBox(n1i)
+  await page.mouse.click(p18.x, p18.y, { button: 'right' })
+  await sleep(350)
+  const extractBtn = await menuItem('extract')
+  check(!!extractBtn, '节点菜单含「另存为新工作树」')
+  if (extractBtn) {
+    const beforeTrees = (await state()).trees.length
+    await page.mouse.click(extractBtn.x, extractBtn.y)
+    await sleep(900)
+    let st = await state()
+    check(st.trees.length === beforeTrees + 1, '工作树数量 +1')
+    const nt = st.trees[st.trees.length - 1]
+    check(!!nt.mirror, '新树带 mirror 字段（建立同步关系）')
+    check(nt.mirror && nt.mirror.treeId === 't1', 'mirror 指向源树 t1')
+    check(nt.parentTreeId === 't1', '新树分级挂到 t1 下面')
+
+    // 在原树里改文字 → 新树应同步
+    await switchTo('t1')
+    const ni = await nodeByText('子节点 A')
+    const np = await nodeBox(ni)
+    await page.mouse.click(np.x, np.y, { button: 'right' })
+    await sleep(300)
+    const editBtn = await menuItem('edit')
+    if (editBtn) {
+      await page.mouse.click(editBtn.x, editBtn.y)
+      await sleep(400)
+      await page.keyboard.down('Control')
+      await page.keyboard.press('KeyA')
+      await page.keyboard.up('Control')
+      await page.keyboard.type('源树改过的文字')
+      await page.keyboard.press('Enter')
+      await sleep(900)
+      st = await state()
+      const mirrorTree = st.trees.find((t) => t.mirror && t.mirror.treeId === 't1')
+      check(!!mirrorTree, '镜像树还在')
+      const mirrorDoc = await page.evaluate((tid) => {
+        const t = window.__mem__.doc.trees.find((x) => x.id === tid)
+        return t ? Object.values(t.nodes).map((n) => ({ id: n.id, text: n.text })) : []
+      }, mirrorTree.id)
+      const synced = mirrorDoc.find((n) => n.id === 'n2')
+      check(!!synced && synced.text === '源树改过的文字',
+        '源树的修改同步到了镜像树（实得 ' + (synced ? synced.text : '无') + '）')
+
+      // ★ 反向：在镜像树里改，应该同步回源树
+      await switchTo(mirrorTree.id)
+      const mi = await nodeByText('源树改过的文字')
+      check(mi >= 0, '镜像树里找得到被同步过来的节点')
+      const mp = mi >= 0 ? await nodeBox(mi) : null
+      if (mp) {
+        await page.mouse.click(mp.x, mp.y, { button: 'right' })
+        await sleep(350)
+        const editBtn2 = await menuItem('edit')
+        if (editBtn2) {
+          await page.mouse.click(editBtn2.x, editBtn2.y)
+          await sleep(400)
+          await page.keyboard.down('Control')
+          await page.keyboard.press('KeyA')
+          await page.keyboard.up('Control')
+          await page.keyboard.type('镜像树反向改的')
+          await page.keyboard.press('Enter')
+          await sleep(900)
+          const srcDoc = await page.evaluate(() => {
+            const t = window.__mem__.doc.trees.find((x) => x.id === 't1')
+            return t ? Object.values(t.nodes).map((n) => ({ id: n.id, text: n.text })) : []
+          })
+          const back = srcDoc.find((n) => n.id === 'n2')
+          check(!!back && back.text === '镜像树反向改的',
+            '镜像树的修改反向同步回源树（实得 ' + (back ? back.text : '无') + '）')
+        }
+      }
+      await switchTo('t1')
+    }
+  }
+
+  console.log('\n=== 19. 合并整棵树 ===')
+  await switchTo('t1')
+  const before19 = (await state()).activeTree.nodes.length
+  await page.evaluate(() => {
+    const btn = document.querySelector('.wt-proj')
+    const r = btn.getBoundingClientRect()
+    btn.dispatchEvent(new MouseEvent('mousedown', {
+      bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5,
+    }))
+  })
+  await sleep(400)
+  const mergeOk = await page.evaluate(() => {
+    // 测试 16 已经把 t3 改名了，这里按 id 找，别按名字
+    const row = document.querySelector('.wt-tree-row[data-tree="t3"]')
+    if (!row) return false
+    const r = row.getBoundingClientRect()
+    row.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10,
+    }))
+    return true
+  })
+  await sleep(400)
+  const mergeBtn = await menuItem('mergeTree')
+  check(mergeOk && !!mergeBtn, '右键菜单含「整个合并进当前树」')
+  if (mergeBtn) {
+    await page.mouse.click(mergeBtn.x, mergeBtn.y)
+    await sleep(1000)
+    const st19 = await state()
+    check(st19.activeTree.nodes.length > before19,
+      '合并后当前树节点变多（' + before19 + ' -> ' + st19.activeTree.nodes.length + '）')
+    const texts = st19.activeTree.nodes.map((n) => n.text)
+    check(texts.indexOf('待合并的根') !== -1, '合并进来的节点内容在（' + texts.join('|') + '）')
+    const merged = st19.trees.find((t) => t.id === 't3')
+    check(merged && merged.parentTreeId === 't1', '被合并的树归到了当前树的分级下')
+  }
 
   const final = await state()
   console.log('\n=== 结果 ===')

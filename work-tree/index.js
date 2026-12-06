@@ -88,6 +88,29 @@ function validateDoc(doc) {
     if (!isPlainObject(tree.nodes)) return 'tree.nodes 必须是对象'
     if (!Array.isArray(tree.stack)) return 'tree.stack 必须是数组'
 
+    // 分级：可选的父树引用，必须指向本文件里存在的另一棵树
+    if (tree.parentTreeId !== undefined && tree.parentTreeId !== null) {
+      if (typeof tree.parentTreeId !== 'string' || !tree.parentTreeId) {
+        return `tree ${tree.id} 的 parentTreeId 非法`
+      }
+      if (tree.parentTreeId === tree.id) return `tree ${tree.id} 不能以自己为父级`
+      if (!doc.trees.some((t) => t.id === tree.parentTreeId)) {
+        return `tree ${tree.id} 指向不存在的父级 ${tree.parentTreeId}`
+      }
+    }
+
+    // 镜像：与另一棵树里的某个节点双向同步
+    if (tree.mirror !== undefined && tree.mirror !== null) {
+      if (!isPlainObject(tree.mirror)) return `tree ${tree.id} 的 mirror 非法`
+      if (typeof tree.mirror.treeId !== 'string' || !tree.mirror.treeId) {
+        return `tree ${tree.id} 的 mirror.treeId 缺失`
+      }
+      if (tree.mirror.treeId === tree.id) return `tree ${tree.id} 的镜像不能指向自己`
+      if (typeof tree.mirror.nodeId !== 'string' || !tree.mirror.nodeId) {
+        return `tree ${tree.id} 的 mirror.nodeId 缺失`
+      }
+    }
+
     const nodes = tree.nodes
     // 每个节点最多被引用一次，用来挡住「同一节点同时挂两个父」这种坏结构。
     const childSeen = new Set()

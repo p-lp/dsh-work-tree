@@ -45,6 +45,8 @@ const code = [
   sliceTidyConsts(),
   'const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))',
   'const newId = (p) => p + Math.random().toString(36).slice(2, 8)',
+  // exportSubtree / pasteIntoTree 用到的深拷贝
+  'const clone = (value) => JSON.parse(JSON.stringify(value))',
   // nodeSize 的全部依赖，按源码里的定义顺序
   sliceFunction('charW'),
   sliceFunction('textWidth'),
@@ -59,8 +61,21 @@ const code = [
   sliceFunction('ensurePositions'),
   sliceFunction('hiddenSet'),
   sliceFunction('boundsOf'),
+  // 工作树分级 + 镜像同步 + 跨树搬运
+  sliceFunction('treeIndex'),
+  sliceFunction('flattenTrees'),
+  sliceFunction('descendantTreeIds'),
+  sliceFunction('copyNodeContent'),
+  sliceFunction('placeNewNodes'),
+  sliceFunction('unlinkFromParent'),
+  sliceFunction('pourSubtreeInto'),
+  sliceFunction('syncMirrors'),
+  sliceFunction('exportSubtree'),
+  sliceFunction('pasteIntoTree'),
   `module.exports = { tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
     textWidth, collectSubtree, countDescendants, isDone,
+    treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
+    pourSubtreeInto, copyNodeContent,
     NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS, FONT }`,
 ].join('\n')
 
@@ -70,6 +85,7 @@ const M = sandbox.module.exports
 const {
   tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
   textWidth, collectSubtree, countDescendants, isDone,
+  treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
   NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS,
 } = M
 
@@ -243,6 +259,136 @@ check(collectSubtree(foldTree, 'r1', []).length > 0, '不传 out 也不应崩')
 // 17. 字宽估算：中文比英文宽
 check(textWidth('中文') > textWidth('ab'), '等长中文应比英文宽')
 check(textWidth('中文') === 26, '两个中文字应等于 2×字号（实得 ' + textWidth('中文') + '）')
+
+// ---- 18. 工作树分级 ----
+const doc = {
+  schemaVersion: 1,
+  activeTreeId: 'A',
+  trees: [
+    { id: 'A', name: '主树', roots: ['a1'], nodes: { a1: { id: 'a1', parent: null, children: [] } } },
+    { id: 'B', name: '子1', parentTreeId: 'A', roots: ['b1'], nodes: { b1: { id: 'b1', parent: null, children: [] } } },
+    { id: 'C', name: '孙1', parentTreeId: 'B', roots: ['c1'], nodes: { c1: { id: 'c1', parent: null, children: [] } } },
+    { id: 'D', name: '另一主树', roots: ['d1'], nodes: { d1: { id: 'd1', parent: null, children: [] } } },
+  ],
+}
+const flat = flattenTrees(doc)
+check(flat.length === 4, 'flattenTrees 应返回全部 4 棵树（实得 ' + flat.length + '）')
+check(flat[0].tree.id === 'A' && flat[0].depth === 0, 'A 是根级 depth 0')
+check(flat[1].tree.id === 'B' && flat[1].depth === 1, 'B 是 A 的子级 depth 1（实得 ' + (flat[1] && flat[1].depth) + '）')
+check(flat[2].tree.id === 'C' && flat[2].depth === 2, 'C 是 B 的子级 depth 2（实得 ' + (flat[2] && flat[2].depth) + '）')
+check(flat[3].tree.id === 'D' && flat[3].depth === 0, 'D 是另一个根级')
+
+const desc = descendantTreeIds(doc, 'A')
+check(desc.size === 2 && desc.has('B') && desc.has('C'), 'A 的后代树是 B、C（实得 ' + [...desc].join(',') + '）')
+check(descendantTreeIds(doc, 'C').size === 0, '叶子树没有后代树')
+
+// 环引用不能把树弄丢
+const cyclic = {
+  trees: [
+    { id: 'X', roots: [], nodes: {}, parentTreeId: 'Y' },
+    { id: 'Y', roots: [], nodes: {}, parentTreeId: 'X' },
+  ],
+}
+const flatCyclic = flattenTrees(cyclic)
+check(flatCyclic.length === 2, '互相引用的坏数据也要把两棵树都列出来（实得 ' + flatCyclic.length + '）')
+
+// 指向不存在的父：降级成根级，不能消失
+const dangling = {
+  trees: [{ id: 'X', roots: [], nodes: {}, parentTreeId: '不存在' }],
+}
+const flatDangling = flattenTrees(dangling)
+check(flatDangling.length === 1 && flatDangling[0].depth === 0, '父级不存在时降级为根级')
+
+// ---- 19. 镜像同步 ----
+function mkTree(id, specs, mirror) {
+  const nodes = {}
+  for (const s of specs) nodes[s.id] = Object.assign({ x: 0, y: 0, links: [], collapsed: false }, s)
+  const t = { id, name: id, roots: specs.filter((s) => !s.parent).map((s) => s.id), nodes, updatedAt: 0 }
+  if (mirror) t.mirror = mirror
+  return t
+}
+// 源树：S1 是根，S1 -> S2 -> S3
+const srcTree = mkTree('SRC', [
+  { id: 'S1', parent: null, children: ['S2'], text: '根', done: false, createdAt: 1 },
+  { id: 'S2', parent: 'S1', children: ['S3'], text: '中间', done: false, createdAt: 2 },
+  { id: 'S3', parent: 'S2', children: [], text: '叶', done: false, createdAt: 3 },
+])
+// 镜像树：就是 S1 这棵子树
+const mirTree = mkTree('MIR', [
+  { id: 'S1', parent: null, children: ['S2'], text: '根', done: false, createdAt: 1 },
+  { id: 'S2', parent: 'S1', children: ['S3'], text: '中间', done: false, createdAt: 2 },
+  { id: 'S3', parent: 'S2', children: [], text: '叶', done: false, createdAt: 3 },
+], { treeId: 'SRC', nodeId: 'S1' })
+const mdoc = { trees: [srcTree, mirTree] }
+
+// 源树改文字 + 标完成
+srcTree.nodes.S2.text = '源改过'
+srcTree.nodes.S2.done = true
+check(syncMirrors(mdoc, 'SRC') === true, '源树改动触发了同步')
+check(mirTree.nodes.S2.text === '源改过', '镜像树同步到文字（实得 ' + mirTree.nodes.S2.text + '）')
+check(mirTree.nodes.S2.done === true, '镜像树同步到完成状态')
+
+// 反向：镜像树加一个节点，源树应该也有
+mirTree.nodes.S4 = { id: 'S4', parent: 'S3', children: [], text: '镜像里加的', done: false, x: 0, y: 0, links: [], createdAt: 4 }
+mirTree.nodes.S3.children.push('S4')
+check(syncMirrors(mdoc, 'MIR') === true, '镜像树改动触发了同步')
+check(!!srcTree.nodes.S4, '镜像树新增的节点同步回了源树')
+check(srcTree.nodes.S3.children.indexOf('S4') !== -1, '父子的 children 关系也同步了')
+
+// 镜像树删节点 → 源树也删
+delete mirTree.nodes.S4
+mirTree.nodes.S3.children = mirTree.nodes.S3.children.filter((c) => c !== 'S4')
+syncMirrors(mdoc, 'MIR')
+check(!srcTree.nodes.S4, '镜像树删掉的节点从源树消失了')
+
+// 坐标不同步：镜像树自己的摆放要保留
+mirTree.nodes.S2.x = 999
+mirTree.nodes.S2.y = 888
+srcTree.nodes.S2.text = '再改一次'
+syncMirrors(mdoc, 'SRC')
+check(mirTree.nodes.S2.x === 999 && mirTree.nodes.S2.y === 888, '同步不动坐标（镜像树保留自己的摆放）')
+check(mirTree.nodes.S2.text === '再改一次', '内容仍然同步')
+
+// 源树的根被删 → 镜像解除关系但不删数据
+delete srcTree.nodes.S1
+srcTree.nodes = { S2: srcTree.nodes.S2, S3: srcTree.nodes.S3 }
+srcTree.nodes.S2.parent = null
+srcTree.roots = ['S2']
+syncMirrors(mdoc, 'SRC')
+check(mirTree.mirror === null, '源树根没了，镜像关系被解除')
+check(Object.keys(mirTree.nodes).length > 0, '解除镜像后数据还在（' + Object.keys(mirTree.nodes).length + ' 个节点）')
+
+// ---- 20. 跨树复制（exportSubtree）----
+const copySrc = mkTree('CS', [
+  { id: 'C1', parent: null, children: ['C2'], text: 'copy根', done: false, createdAt: 1 },
+  { id: 'C2', parent: 'C1', children: [], text: 'copy子', done: false, createdAt: 2 },
+])
+const idMap = new Map([['C1', 'NEW1'], ['C2', 'NEW2']])
+const bundle = exportSubtree(copySrc, 'C1', (old) => idMap.get(old))
+check(bundle.rootId === 'NEW1', 'exportSubtree 返回新的根 id')
+check(Object.keys(bundle.nodes).length === 2, 'exportSubtree 导出了 2 个节点')
+check(bundle.nodes.NEW1.children[0] === 'NEW2', '导出的子节点 id 被重写')
+check(bundle.nodes.NEW2.parent === 'NEW1', '导出的父子关系被重写')
+check(copySrc.nodes.C1 && copySrc.nodes.C2, '导出不影响源树')
+
+// ---- 21. 粘贴到目标树 ----
+const destTree = mkTree('DST', [
+  { id: 'D1', parent: null, children: [], text: '目标根', done: false, createdAt: 1 },
+])
+const pastedRoot = pasteIntoTree(destTree, bundle, 'D1')
+check(pastedRoot === 'NEW1', 'pasteIntoTree 返回粘贴的根')
+check(destTree.nodes.NEW1.parent === 'D1', '粘贴的根挂到了目标节点下')
+check(destTree.nodes.D1.children.indexOf('NEW1') !== -1, '目标节点的 children 更新了')
+check(Object.keys(destTree.nodes).length === 3, '目标树节点数正确（' + Object.keys(destTree.nodes).length + '）')
+
+// 粘到顶层
+const destTree2 = mkTree('DST2', [
+  { id: 'E1', parent: null, children: [], text: '目标根2', done: false, createdAt: 1 },
+])
+pasteIntoTree(destTree2, bundle, null)
+check(destTree2.nodes.NEW1.parent === null, '粘到顶层时 parent 为 null')
+check(destTree2.roots.indexOf('NEW1') !== -1, '粘到顶层时进了 roots')
+
 
 console.log('bounds', b)
 console.log('')

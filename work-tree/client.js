@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
     const PAD_X = 10 // 节点左右内边距
     const PAD_Y = 7 // 节点上下内边距
     const MAX_ROWS = 8 // 最多显示几行，再多就裁掉
-    const LINK_W = 22 // 右侧「关联对话」色块占用的宽度
+    const LINK_W = 29 // 右侧「关联对话」按钮占用的宽度（21px 按钮 + 6px 间距 + 2px 余量）
     const DRAG_THRESHOLD = 4
     const CLICK_DELAY = 200
 
@@ -108,7 +108,7 @@ window.__ModuleLoader__.load({
     }
 
     function makeNode(parent, text, x, y) {
-      return {
+      const node = {
         id: newId('n'),
         parent,
         children: [],
@@ -121,6 +121,7 @@ window.__ModuleLoader__.load({
         y: typeof y === 'number' ? y : 0,
         createdAt: Date.now(),
       }
+      return node
     }
 
     function collectSubtree(tree, id, out) {
@@ -137,6 +138,246 @@ window.__ModuleLoader__.load({
     /** 不含自己，只数下级数量（折叠徽标上要显示）。 */
     function countDescendants(tree, id) {
       return Math.max(0, collectSubtree(tree, id, []).length - 1)
+    }
+
+    // ------------------------------------------------------------ 工作树分层
+    //
+    // 树与树之间可以像目录一样分级：tree.parentTreeId 指向父树。
+    // 只有一层引用关系，成环由校验挡住，这里再兜一层防御。
+
+    /** 按 parentTreeId 把树分到各自父下；'键' 为空串表示根级。 */
+    function treeIndex(doc) {
+      const byParent = new Map()
+      const all = doc && Array.isArray(doc.trees) ? doc.trees : []
+      for (const t of all) {
+        const p = t.parentTreeId
+        const valid = p && p !== t.id && all.some((x) => x.id === p)
+        const key = valid ? p : ''
+        if (!byParent.has(key)) byParent.set(key, [])
+        byParent.get(key).push(t)
+      }
+      return byParent
+    }
+
+    /** 深度优先展开成 [{tree, depth}]，用于下拉菜单的缩进显示。 */
+    function flattenTrees(doc) {
+      const byParent = treeIndex(doc)
+      const out = []
+      const seen = new Set()
+      const walk = (parentKey, depth) => {
+        if (depth > 40) return
+        for (const t of byParent.get(parentKey) || []) {
+          if (seen.has(t.id)) continue
+          seen.add(t.id)
+          out.push({ tree: t, depth })
+          walk(t.id, depth + 1)
+        }
+      }
+      walk('', 0)
+      // 环 / 坏引用的兜底：没走到的也列出来，不能凭空丢树。
+      for (const t of (doc && doc.trees) || []) {
+        if (!seen.has(t.id)) {
+          seen.add(t.id)
+          out.push({ tree: t, depth: 0 })
+        }
+      }
+      return out
+    }
+
+    /** 某棵树的全部后代树 id —— 防止把父树挂到自己的子孙下面成环。 */
+    function descendantTreeIds(doc, treeId) {
+      const byParent = treeIndex(doc)
+      const out = new Set()
+      const walk = (id, guard) => {
+        if (guard > 60) return
+        for (const t of byParent.get(id) || []) {
+          if (out.has(t.id)) continue
+          out.add(t.id)
+          walk(t.id, guard + 1)
+        }
+      }
+      walk(treeId, 0)
+      return out
+    }
+
+    // ------------------------------------------------------------ 镜像同步
+    //
+    // 「另存为新工作树」不再是拷贝后就各走各的，而是建立一条镜像关系：
+    //   mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
+    //
+    // 不变式：镜像树的节点集合 === 源树中以 nodeId 为根的子树（**节点 id 相同**），
+    //        镜像树的那个根节点 parent 为 null。
+    //
+    // 因此同步只做一件事：把「刚被修改的那一侧」的内容推给另一侧。
+    // **坐标不在同步范围内** —— 每棵树有自己的摆放，这是刻意保留的自由。
+
+    /** 把内容字段从 src 拷到 dst（不含 id / 坐标）。 */
+    function copyNodeContent(dst, src) {
+      dst.text = src.text
+      dst.done = src.done
+      if (src.status === undefined) delete dst.status
+      else dst.status = src.status
+      dst.links = Array.isArray(src.links) ? src.links.map((l) => Object.assign({}, l)) : []
+      dst.createdAt = src.createdAt
+      dst.collapsed = Boolean(src.collapsed)
+    }
+
+    /** 同步过程中新出现的节点没有坐标，用一次自动排版给它们找落点。 */
+    function placeNewNodes(tree) {
+      const need = Object.values(tree.nodes).filter(
+        (n) => typeof n.x !== 'number' || typeof n.y !== 'number' || n._newPos === true,
+      )
+      if (!need.length) return
+      const laid = tidyPositions(tree)
+      for (const n of need) {
+        const p = laid.get(n.id)
+        n.x = p ? Math.round(p.x) : 40
+        n.y = p ? Math.round(p.y) : 40
+        delete n._newPos
+      }
+    }
+
+    /** 从 children 列表里摘掉一个 id。 */
+    function unlinkFromParent(tree, id) {
+      const node = tree.nodes[id]
+      if (!node || !node.parent) return
+      const parent = tree.nodes[node.parent]
+      if (!parent || !Array.isArray(parent.children)) return
+      const ix = parent.children.indexOf(id)
+      if (ix >= 0) parent.children.splice(ix, 1)
+    }
+
+    /**
+     * 把源树里以 rootId 为根的子树灌进目标树（覆盖目标树里的同名区域）。
+     * 目标树里已有同 id 节点时保留其坐标，只更新内容。
+     */
+    function pourSubtreeInto(sourceTree, rootId, targetTree, rootParentId) {
+      const wanted = collectSubtree(sourceTree, rootId, [])
+      const oldIds = collectSubtree(targetTree, rootId, [])
+      const wantedSet = new Set(wanted)
+      // 1. 目标里多出来的（源已删除）清掉
+      for (const id of oldIds) {
+        if (id === rootId) continue
+        if (!wantedSet.has(id)) {
+          unlinkFromParent(targetTree, id)
+          delete targetTree.nodes[id]
+        }
+      }
+      // 2. 源里有的，逐个写进目标
+      for (const id of wanted) {
+        const src = sourceTree.nodes[id]
+        if (!src) continue
+        const keep = targetTree.nodes[id]
+        const dst = keep || { id, x: undefined, y: undefined, _newPos: true }
+        copyNodeContent(dst, src)
+        dst.parent = id === rootId ? rootParentId : src.parent
+        dst.children = Array.isArray(src.children) ? src.children.slice() : []
+        targetTree.nodes[id] = dst
+      }
+      placeNewNodes(targetTree)
+    }
+
+    /**
+     * 双向同步所有镜像对。changedTreeId 是「刚被改动的那棵树」。
+     * 返回是否发生了同步（供 commit 决定要不要继续）。
+     */
+    function syncMirrors(doc, changedTreeId) {
+      if (!doc || !Array.isArray(doc.trees) || !changedTreeId) return false
+      let touched = false
+      for (const mirrorTree of doc.trees) {
+        const m = mirrorTree.mirror
+        if (!m || typeof m.treeId !== 'string') continue
+        const sourceTree = doc.trees.find((t) => t.id === m.treeId)
+        if (!sourceTree) {
+          mirrorTree.mirror = null
+          touched = true
+          continue
+        }
+        const rootId = m.nodeId
+        const fromSource = changedTreeId === sourceTree.id
+        const fromMirror = changedTreeId === mirrorTree.id
+        if (!fromSource && !fromMirror) continue
+
+        // 源里的根被删了 —— 镜像失去依附，降级成独立树，数据留着。
+        if (!sourceTree.nodes[rootId]) {
+          mirrorTree.mirror = null
+          touched = true
+          continue
+        }
+
+        if (fromSource) {
+          // 源 → 镜像：整棵镜像树就是这个子树
+          pourSubtreeInto(sourceTree, rootId, mirrorTree, null)
+          mirrorTree.roots = [rootId]
+        } else {
+          // 镜像 → 源：把镜像树的内容灌回源里那个位置
+          const rootParent = sourceTree.nodes[rootId].parent
+          pourSubtreeInto(mirrorTree, rootId, sourceTree, rootParent)
+          // 源树必须有这个根
+          if (sourceTree.roots.indexOf(rootId) === -1 && !rootParent) {
+            if (sourceTree.roots.indexOf(rootId) === -1) sourceTree.roots.push(rootId)
+          }
+          sourceTree.roots = sourceTree.roots.filter((r) => Boolean(sourceTree.nodes[r]))
+          if (!sourceTree.roots.length) sourceTree.roots = [rootId]
+          sourceTree.roots = sourceTree.roots.filter((r, i, arr) => arr.indexOf(r) === i)
+        }
+        touched = true
+      }
+      return touched
+    }
+
+    // ------------------------------------------------------------ 跨树搬运
+
+    /**
+     * 复制一棵子树出来。idMap 决定新 id（复制到别处要换 id，避免和源树撞）。
+     * 返回 { rootId, nodes } —— nodes 已经是按 idMap 重命名过的独立副本。
+     */
+    function exportSubtree(tree, rootId, idMap) {
+      const ids = collectSubtree(tree, rootId, [])
+      const nodes = {}
+      for (const id of ids) {
+        const src = tree.nodes[id]
+        if (!src) continue
+        const copy = clone(src)
+        copy.id = idMap(id)
+        copy.parent = src.parent && ids.indexOf(src.parent) !== -1 ? idMap(src.parent) : null
+        copy.children = (src.children || [])
+          .filter((c) => ids.indexOf(c) !== -1)
+          .map((c) => idMap(c))
+        nodes[copy.id] = copy
+      }
+      return { rootId: idMap(rootId), nodes }
+    }
+
+    /** 把 exportSubtree 的产物粘进目标树，挂到 parentId 下（null = 作为新根）。 */
+    function pasteIntoTree(tree, bundle, parentId) {
+      for (const node of Object.values(bundle.nodes)) tree.nodes[node.id] = node
+      const root = tree.nodes[bundle.rootId]
+      if (!root) return null
+      if (parentId && tree.nodes[parentId]) {
+        root.parent = parentId
+        tree.nodes[parentId].children.push(bundle.rootId)
+        tree.nodes[parentId].collapsed = false
+      } else {
+        root.parent = null
+        tree.roots.push(bundle.rootId)
+      }
+      // 粘贴进来的节点坐标是源树的，可能落在很远的地方：整块挪到目标附近
+      const b = boundsOf({ nodes: bundle.nodes, roots: [bundle.rootId] })
+      let anchorX = 60
+      let anchorY = 60
+      if (parentId && tree.nodes[parentId]) {
+        const p = tree.nodes[parentId]
+        anchorX = p.x + nodeSize(p).w / 2 + 60
+        anchorY = p.y + nodeSize(p).h / 2 + 60
+      }
+      const dx = anchorX - b.minX
+      const dy = anchorY - b.minY
+      for (const node of Object.values(bundle.nodes)) {
+        node.x = Math.round((node.x || 0) + dx)
+        node.y = Math.round((node.y || 0) + dy)
+      }
+      return bundle.rootId
     }
 
     /** 初次使用（节点还没有坐标）时，用一次 tidy tree 给出起始位置。 */
@@ -300,6 +541,30 @@ window.__ModuleLoader__.load({
         }
       }
       return { minX, maxX, minY, maxY }
+    }
+
+    /** 聊天气泡图标：用来表示「这个节点关联了一段对话」。 */
+    function ChatGlyph({ size }) {
+      const s = size || 13
+      return h(
+        'svg',
+        {
+          width: s,
+          height: s,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+          style: { display: 'block' },
+        },
+        // 气泡主体（带左下小尾巴）
+        h('path', { d: 'M13.2 8.4c0 2.4-2.3 4.4-5.2 4.4-.6 0-1.2-.1-1.7-.2L3 14.2l.8-2.4C2.7 10.9 2 9.8 2 8.4 2 6 4.3 4 7.2 4s6 2 6 4.4z' }),
+        // 三个点，暗示「对话内容」
+        h('path', { d: 'M6.1 8.4h.01M8 8.4h.01M9.9 8.4h.01' }),
+      )
     }
 
     // ------------------------------------------------------------ 图标
@@ -534,16 +799,26 @@ window.__ModuleLoader__.load({
       '  font-size:9px;line-height:12px;text-align:center;opacity:0;pointer-events:none;',
       '  transition:opacity .1s}',
       '.wt-node.folded:hover .wt-fold-cnt{opacity:1}',
-      /* 关联对话色块：贴在节点最右侧 */
-      '.wt-link{flex:none;margin-left:6px;width:14px;height:18px;border-radius:4px;',
-      '  cursor:pointer;position:relative;',
-      '  background:linear-gradient(180deg,#5c7cff,#3f5be0);',
-      '  box-shadow:0 0 0 1px rgba(255,255,255,.22) inset,0 1px 4px rgba(77,107,254,.5)}',
-      '.wt-link:hover{background:linear-gradient(180deg,#7b95ff,#4d6bfe);',
-      '  box-shadow:0 0 0 1px rgba(255,255,255,.3) inset,0 0 9px rgba(77,107,254,.75)}',
-      '.wt-link .cnt{position:absolute;right:-5px;top:-5px;min-width:12px;height:12px;',
-      '  border-radius:6px;background:var(--wt-blue);color:#fff;font-size:9px;line-height:12px;',
-      '  text-align:center;padding:0 2px;box-shadow:0 0 0 1.5px var(--wt-panel)}',
+      /* 关联对话：一个带聊天气泡图标的小按钮。
+         用图标而不是纯色块，是为了「一眼看出这是对话」；
+         圆角 + 描边让它看起来就是能点的按钮。 */
+      '.wt-link{flex:none;margin-left:6px;width:21px;height:21px;border-radius:6px;',
+      '  cursor:pointer;position:relative;display:inline-flex;align-items:center;',
+      '  justify-content:center;color:var(--wt-blue);',
+      '  border:1px solid color-mix(in srgb,var(--wt-blue) 32%,transparent);',
+      '  background:color-mix(in srgb,var(--wt-blue) 10%,transparent);',
+      '  transition:background .13s,color .13s,border-color .13s,transform .13s}',
+      '.wt-link:hover{background:var(--wt-blue);color:#fff;',
+      '  border-color:var(--wt-blue);transform:scale(1.08);',
+      '  box-shadow:0 2px 8px color-mix(in srgb,var(--wt-blue) 45%,transparent)}',
+      '.wt-link:active{transform:scale(.96)}',
+      '.wt-link svg{display:block;pointer-events:none}',
+      /* 多个关联时的小数字角标 */
+      '.wt-link .cnt{position:absolute;right:-4px;top:-4px;min-width:11px;height:11px;',
+      '  border-radius:6px;background:var(--wt-blue);color:#fff;font-size:8px;line-height:11px;',
+      '  text-align:center;padding:0 2px;font-weight:600;',
+      '  box-shadow:0 0 0 1.5px var(--wt-panel)}',
+      '.wt-link:hover .cnt{background:#fff;color:var(--wt-blue)}',
       '.wt-add{position:absolute;right:-9px;bottom:-9px;width:17px;height:17px;',
       '  border-radius:50%;border:1px solid color-mix(in srgb,var(--wt-blue) 55%,transparent);',
       '  background:var(--wt-panel);color:var(--wt-blue);font-size:12px;line-height:15px;',
@@ -604,6 +879,19 @@ window.__ModuleLoader__.load({
       '.wt-menu-item .key{margin-left:auto;font-size:10px;color:var(--wt-dim);',
       '  font-family:var(--dsw-font-mono,ui-monospace,monospace)}',
       '.wt-menu-sep{height:1px;margin:4px 2px;background:var(--wt-line)}',
+      /* 工作树分级列表：缩进 + 折叠箭头 + 同步角标 */
+      '.wt-tree-row{gap:2px}',
+      '.wt-tree-caret{flex:none;width:14px;height:14px;line-height:14px;text-align:center;',
+      '  font-size:9px;color:var(--wt-dim);border-radius:3px;cursor:pointer}',
+      '.wt-tree-caret.empty{cursor:default;opacity:0}',
+      '.wt-tree-caret:not(.empty):hover{background:var(--wt-hover);color:var(--wt-fg)}',
+      '.wt-tree-indent{flex:none}',
+      '.wt-tree-badge{flex:none;font-size:10px;color:var(--wt-blue);',
+      '  padding:0 3px;border-radius:3px;background:color-mix(in srgb,var(--wt-blue) 16%,transparent)}',
+      /* 剪贴板提示条 */
+      '.wt-clip{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:10.5px;',
+      '  flex:none;color:var(--wt-dim);border-top:1px solid var(--wt-line);',
+      '  background:color-mix(in srgb,var(--wt-blue) 8%,transparent)}',
     ].join('\n')
 
     // ------------------------------------------------------------ 面板主体
@@ -622,6 +910,8 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = useState(false)
       const [drag, setDrag] = useState(null)
       const [menu, setMenu] = useState(null)
+      const [undoDepth, setUndoDepth] = useState(0)
+      const [clip, setClip] = useState(null)
 
       const docRef = useRef(null)
       const revRef = useRef(0)
@@ -689,9 +979,20 @@ window.__ModuleLoader__.load({
           if (!prev) return null
           const next = clone(prev)
           const result = mutator(next)
+          // 改动落盘前先跑一遍镜像同步：把这一侧的改动推给所有参照它的树。
+          // 同步是「派生的」，不进撤销栈（撤销一次就应该整体回退）。
+          if (!options || options.sync !== false) {
+            try {
+              const changedTreeId = (options && options.treeId) || next.activeTreeId
+              syncMirrors(next, changedTreeId)
+            } catch (err) {
+              setError('同步失败：' + String((err && err.message) || err))
+            }
+          }
           if (!options || options.undo !== false) {
-            undoRef.current.push(prev)
+            undoRef.current.push({ doc: prev, label: (options && options.label) || '操作' })
             if (undoRef.current.length > 60) undoRef.current.shift()
+            setUndoDepth(undoRef.current.length)
           }
           docRef.current = next
           setDoc(next)
@@ -739,11 +1040,24 @@ window.__ModuleLoader__.load({
       }, [load])
 
       const undo = useCallback(() => {
-        const prev = undoRef.current.pop()
-        if (!prev) return
+        const entry = undoRef.current.pop()
+        if (!entry) {
+          setError('没有可撤销的操作了')
+          setTimeout(() => setError(''), 1500)
+          return
+        }
+        // 兼容旧结构（直接存 doc）和新结构（{doc,label}）
+        const prev = entry && entry.doc ? entry.doc : entry
         docRef.current = prev
         setDoc(prev)
+        setUndoDepth(undoRef.current.length)
+        // 撤销后当前树可能已经不存在了
+        const t = getTree(prev)
+        setSel(t && t.focusId && t.nodes[t.focusId] ? t.focusId : null)
+        setEditing(null)
         scheduleSave()
+        setError('已撤销：' + ((entry && entry.label) || '上一步操作'))
+        setTimeout(() => setError(''), 1500)
       }, [scheduleSave])
 
       // -------------------------------------------------------- 视图
@@ -913,7 +1227,7 @@ window.__ModuleLoader__.load({
               node.y = Math.round(b.y + dy)
             }
             t.updatedAt = Date.now()
-          })
+          }, { label: '拖动节点' })
         }
         window.addEventListener('mousemove', onMove)
         window.addEventListener('mouseup', onUp)
@@ -980,7 +1294,7 @@ window.__ModuleLoader__.load({
             t.focusId = node.id
             t.updatedAt = Date.now()
             return node.id
-          })
+          }, { label: '新建同级' })
           if (created) {
             setSel(created)
             setEditing(created)
@@ -1003,7 +1317,7 @@ window.__ModuleLoader__.load({
             t.focusId = node.id
             t.updatedAt = Date.now()
             return node.id
-          })
+          }, { label: '新建下级' })
           if (created) {
             setSel(created)
             setEditing(created)
@@ -1029,7 +1343,7 @@ window.__ModuleLoader__.load({
             if (!t.nodes[t.focusId]) t.focusId = t.roots[0]
             const sibling = list[Math.min(index, list.length - 1)]
             return sibling || t.roots[0]
-          })
+          }, { label: '删除节点' })
           setSel(nextSel)
         },
         [commit],
@@ -1048,7 +1362,7 @@ window.__ModuleLoader__.load({
             if (!t || !t.nodes[id]) return
             t.nodes[id].text = trimmed
             t.updatedAt = Date.now()
-          })
+          }, { label: '修改文字' })
         },
         [commit, removeNode],
       )
@@ -1066,7 +1380,7 @@ window.__ModuleLoader__.load({
             }
           }
           t.updatedAt = Date.now()
-        })
+        }, { label: '自动排版' })
         setTimeout(() => fitRef.current && fitRef.current(), 30)
       }, [commit])
 
@@ -1088,28 +1402,96 @@ window.__ModuleLoader__.load({
         [commit],
       )
 
-      const addProject = useCallback(() => {
-        const created = commit((next) => {
-          const rootId = newId('n')
-          const node = makeNode(null, '', 40, 40)
-          node.id = rootId
-          const treeId = newId('t')
-          next.trees.push({
-            id: treeId,
-            name: '新项目 ' + next.trees.length,
-            roots: [rootId],
-            nodes: { [rootId]: node },
-            focusId: rootId,
-            stack: [],
-            updatedAt: Date.now(),
-          })
-          next.activeTreeId = treeId
-          return rootId
-        })
-        setSel(created)
-        setEditing(created)
-        fittedFor.current = null
-      }, [commit])
+      const addProject = useCallback(
+        (parentTreeId) => {
+          const created = commit((next) => {
+            const rootId = newId('n')
+            const node = makeNode(null, '', 60, 60)
+            node.id = rootId
+            const treeId = newId('t')
+            const tree = {
+              id: treeId,
+              name: '新项目 ' + next.trees.length,
+              roots: [rootId],
+              nodes: { [rootId]: node },
+              focusId: rootId,
+              stack: [],
+              updatedAt: Date.now(),
+            }
+            const parent = parentTreeId && next.trees.some((t) => t.id === parentTreeId)
+              ? parentTreeId
+              : null
+            if (parent) tree.parentTreeId = parent
+            next.trees.push(tree)
+            next.activeTreeId = treeId
+            return rootId
+          }, { label: '新建工作树' })
+          setSel(created)
+          setEditing(created)
+          fittedFor.current = null
+        },
+        [commit],
+      )
+
+      /** 删除整棵工作树。镜像关系会一并清理，避免留下指向空树的分级引用。 */
+      const deleteTree = useCallback(
+        (treeId) => {
+          commit((next) => {
+            if (!Array.isArray(next.trees)) return
+            const target = next.trees.find((t) => t.id === treeId)
+            if (!target) return
+            if (next.trees.length <= 1) {
+              setError('至少要保留一个工作树')
+              setTimeout(() => setError(''), 1800)
+              return
+            }
+            const children = next.trees.filter((t) => t.parentTreeId === treeId)
+            // 子级上提一层，不要连带删掉别人的东西
+            for (const c of children) {
+              if (target.parentTreeId) c.parentTreeId = target.parentTreeId
+              else delete c.parentTreeId
+            }
+            // 指向这棵树的镜像关系全部解除
+            for (const t of next.trees) {
+              if (t.mirror && t.mirror.treeId === treeId) t.mirror = null
+            }
+            next.trees = next.trees.filter((t) => t.id !== treeId)
+            if (next.activeTreeId === treeId) {
+              const first = next.trees[0]
+              next.activeTreeId = first ? first.id : null
+            }
+          }, { label: '删除工作树' })
+          const t = docRef.current ? getTree(docRef.current) : null
+          setSel(t ? t.focusId || t.roots[0] || null : null)
+          setEditing(null)
+          fittedFor.current = null
+        },
+        [commit],
+      )
+
+      /** 调整工作树的层级（拖进别的树下面 / 提到根级）。 */
+      const setTreeParent = useCallback(
+        (treeId, parentTreeId) => {
+          commit((next) => {
+            const t = next.trees.find((x) => x.id === treeId)
+            if (!t) return
+            if (!parentTreeId) {
+              delete t.parentTreeId
+              return
+            }
+            if (parentTreeId === treeId) return
+            // 不能挂到自己的子孙下面，否则分级成环
+            if (descendantTreeIds(next, treeId).has(parentTreeId)) {
+              setError('不能把工作树挂到它自己的子级下面')
+              setTimeout(() => setError(''), 2200)
+              return
+            }
+            if (!next.trees.some((x) => x.id === parentTreeId)) return
+            t.parentTreeId = parentTreeId
+          }, { label: '调整工作树层级' })
+        },
+        [commit],
+      )
 
       const renameProject = useCallback(
         (name) => {
@@ -1122,7 +1504,7 @@ window.__ModuleLoader__.load({
               t.name = trimmed.slice(0, 60)
               t.updatedAt = Date.now()
             }
-          })
+          }, { label: '重命名工作树' })
         },
         [commit],
       )
@@ -1136,7 +1518,7 @@ window.__ModuleLoader__.load({
             if (!node.children.length) return
             node.collapsed = !node.collapsed
             t.updatedAt = Date.now()
-          })
+          }, { label: '折叠/展开' })
         },
         [commit],
       )
@@ -1150,14 +1532,17 @@ window.__ModuleLoader__.load({
               node.collapsed = Boolean(folded) && node.children.length > 0
             }
             t.updatedAt = Date.now()
-          })
+          }, { label: '全部折叠/展开' })
         },
         [commit],
       )
 
       /**
        * 以某个节点为根，把它的整棵子树另存为一个新的工作树。
-       * 原工作树保持不变 —— 用户要的是「同一份记录，多一个独立视角」。
+       *
+       * 和上一版的区别：现在会建立**镜像关系**（mirror），
+       * 之后两边任何一侧改了内容都会自动同步到另一侧。
+       * 新树会挂到原树的下面（parentTreeId），于是下拉框里显示成子级。
        */
       const extractSubtree = useCallback(
         (rootId, name) => {
@@ -1165,7 +1550,7 @@ window.__ModuleLoader__.load({
             const t = getTree(next)
             if (!t || !t.nodes[rootId]) return null
             const ids = collectSubtree(t, rootId, [])
-            // 以原树里子树的最小左上角为基准平移，新树从 (40,40) 开始摆。
+            // 以原树里子树的最小左上角为基准平移，新树从 (60,60) 开始摆。
             let minX = Infinity
             let minY = Infinity
             for (const id of ids) {
@@ -1182,7 +1567,7 @@ window.__ModuleLoader__.load({
             for (const id of ids) {
               const src = t.nodes[id]
               const copy = clone(src)
-              copy.id = src.id // 节点 id 保留，链接与撤销栈都更好懂
+              copy.id = src.id // 镜像要求 id 相同，靠它认「同一个节点」
               copy.x = Math.round((src.x || 0) + OFF_X)
               copy.y = Math.round((src.y || 0) + OFF_Y)
               if (id === rootId) copy.parent = null
@@ -1197,13 +1582,16 @@ window.__ModuleLoader__.load({
               roots: [rootId],
               nodes,
               focusId: rootId,
-              origin: { treeId: t.id, nodeId: rootId },
               stack: [],
               updatedAt: Date.now(),
+              // 分级：挂到父树下面（下拉框里显示成子级）
+              parentTreeId: t.id,
+              // 镜像：与源树的这个节点双向同步
+              mirror: { treeId: t.id, nodeId: rootId },
             })
             next.activeTreeId = treeId
             return treeId
-          })
+          }, { label: '另存为新工作树', treeId: null })
           if (newTreeId) {
             setSel(rootId)
             setEditing(null)
@@ -1230,8 +1618,87 @@ window.__ModuleLoader__.load({
             t.roots.push(id)
             t.updatedAt = Date.now()
             return id
-          })
+          }, { label: '从主树分离' })
           setSel(nextSel)
+        },
+        [commit],
+      )
+
+      /**
+       * 合并：把**另一棵工作树**整个并进当前树里，挂到某个节点下。
+       * 走的是「复制」语义（源树保持不动），节点全部换新 id。
+       * 合并进来的树若不空，会被归入当前树的分级（parentTreeId）。
+       */
+      const mergeTreeInto = useCallback(
+        (sourceTreeId, targetParentId) => {
+          const merged = commit((next) => {
+            const target = getTree(next)
+            if (!target) return null
+            const source = next.trees.find((t) => t.id === sourceTreeId)
+            if (!source) return null
+            if (source.id === target.id) return null
+
+            // 源树可能有多个根：全部并进来，第一个挂到目标节点下，其余作为新根
+            const idMap = new Map()
+            for (const node of Object.values(source.nodes)) idMap.set(node.id, newId('n'))
+            const added = {}
+            for (const node of Object.values(source.nodes)) {
+              const nid = idMap.get(node.id)
+              added[nid] = Object.assign({}, clone(node), { id: nid })
+            }
+            for (const n of Object.values(added)) {
+              n.parent = n.parent && idMap.has(n.parent) ? idMap.get(n.parent) : null
+              n.children = (n.children || []).filter((c) => idMap.has(c)).map((c) => idMap.get(c))
+            }
+            for (const [nid, n] of Object.entries(added)) target.nodes[nid] = n
+
+            // 坐标：整块挪到落点附近
+            const srcBounds = boundsOf({ nodes: added, roots: source.roots.map((r) => idMap.get(r)).filter(Boolean) })
+            let ax = 80
+            let ay = 80
+            if (targetParentId && target.nodes[targetParentId]) {
+              const p = target.nodes[targetParentId]
+              ax = p.x + nodeSize(p).w / 2 + 70
+              ay = p.y + nodeSize(p).h / 2 + 70
+            } else {
+              const tb = boundsOf(target, hiddenSet(target))
+              ax = tb.minX
+              ay = tb.maxY + 80
+            }
+            const dx = ax - srcBounds.minX
+            const dy = ay - srcBounds.minY
+
+            source.roots.forEach((oldRoot, index) => {
+              const nid = idMap.get(oldRoot)
+              const rootNode = added[nid]
+              if (!rootNode) return
+              // 第一个根挂到目标节点下（如果有），其余作为目标树的新根
+              if (index === 0 && targetParentId && target.nodes[targetParentId]) {
+                rootNode.parent = targetParentId
+                target.nodes[targetParentId].children.push(nid)
+                target.nodes[targetParentId].collapsed = false
+              } else {
+                rootNode.parent = null
+                target.roots.push(nid)
+              }
+            })
+            for (const n of Object.values(added)) {
+              n.x = Math.round((n.x || 0) + dx)
+              n.y = Math.round((n.y || 0) + dy)
+            }
+
+            // 分级：合并进来的源树成为当前树的子级
+            source.parentTreeId = target.id
+            delete source.mirror
+            target.focusId = target.roots[0] || null
+            target.updatedAt = Date.now()
+            return true
+          }, { label: '合并工作树' })
+          if (merged) {
+            setError('已把整棵树合并进来')
+            setTimeout(() => setError(''), 2000)
+          }
+          return merged
         },
         [commit],
       )
@@ -1377,6 +1844,138 @@ window.__ModuleLoader__.load({
         [commit],
       )
 
+      // -------------------------------------------------------- 跨树复制 / 剪切 / 粘贴
+      //
+      // 剪贴板放在内存里（不进 doc，不跨会话持久化 —— 用户要的是「这次搬一下」）。
+      // 复制出来的节点全部换新 id，避免和目标树里已有的节点撞。
+
+      /** 选中节点整棵子树复制（或剪切）到内存剪贴板。 */
+      const copySubtree = useCallback(
+        (id, cut) => {
+          const t = docRef.current ? getTree(docRef.current) : null
+          if (!t || !t.nodes[id]) return
+          // 每次都重新生成 id：同一份内容粘多次，每次都是独立副本。
+          const idMap = new Map()
+          const makeId = (oldId) => {
+            if (!idMap.has(oldId)) idMap.set(oldId, newId('n'))
+            return idMap.get(oldId)
+          }
+          const ids = collectSubtree(t, id, [])
+          const bundle = {
+            sourceTreeId: t.id,
+            sourceTreeName: t.name,
+            rootText: String(t.nodes[id].text || '').trim(),
+            count: ids.length,
+            cut: Boolean(cut),
+            nodes: {},
+            rootId: null,
+          }
+          // 先把所有 id 映射建好，再生成节点，保证顺序无关
+          for (const nid of ids) makeId(nid)
+          const exported = exportSubtree(t, id, (oldId) => idMap.get(oldId))
+          bundle.nodes = exported.nodes
+          bundle.rootId = exported.rootId
+          setClip(bundle)
+
+          if (cut) {
+            commit((next) => {
+              const tt = getTree(next)
+              if (!tt || !tt.nodes[id]) return
+              const node = tt.nodes[id]
+              unlinkFromParent(tt, id)
+              const ix = tt.roots.indexOf(id)
+              if (ix >= 0) tt.roots.splice(ix, 1)
+              for (const gone of collectSubtree(tt, id, [])) delete tt.nodes[gone]
+              tt.focusId = tt.roots[0] || null
+              tt.updatedAt = Date.now()
+            }, { label: '剪切子树' })
+            setSel(null)
+            setError('已剪切（' + bundle.count + ' 个节点），去目标树里粘贴')
+            setTimeout(() => setError(''), 2500)
+          } else {
+            setError('已复制（' + bundle.count + ' 个节点），去目标树里粘贴')
+            setTimeout(() => setError(''), 2500)
+          }
+        },
+        [commit],
+      )
+
+      /**
+       * 把剪贴板内容粘进当前树。
+       * parentId 为空 = 作为一个新的根；否则挂到该节点下当子节点。
+       */
+      const pasteSubtree = useCallback(
+        (bundle, parentId) => {
+          if (!bundle || !bundle.nodes) return null
+          const pasted = commit((next) => {
+            const t = getTree(next)
+            if (!t) return null
+            // 每次粘贴重新换 id：同一个剪贴板可以反复粘，不会互相覆盖
+            const idMap = new Map()
+            const nodes = {}
+            for (const n of Object.values(bundle.nodes)) {
+              const nid = newId('n')
+              idMap.set(n.id, nid)
+              nodes[nid] = Object.assign({}, clone(n), { id: nid })
+            }
+            for (const n of Object.values(nodes)) {
+              n.parent = n.parent && idMap.has(n.parent) ? idMap.get(n.parent) : null
+              n.children = (n.children || [])
+                .filter((c) => idMap.has(c))
+                .map((c) => idMap.get(c))
+            }
+            const rootId = idMap.get(bundle.rootId)
+            const root = nodes[rootId]
+            if (!root) return null
+            root.parent = null
+            if (parentId && t.nodes[parentId] && !nodes[parentId]) {
+              root.parent = parentId
+            }
+            // 写进树
+            for (const [nid, n] of Object.entries(nodes)) t.nodes[nid] = n
+            if (root.parent) {
+              t.nodes[root.parent].children.push(rootId)
+              t.nodes[root.parent].collapsed = false
+            } else {
+              t.roots.push(rootId)
+            }
+            // 坐标：贴着落点放，别飞到画布外面去
+            const pb = boundsOf({ nodes, roots: [rootId] })
+            let ax = 60
+            let ay = 60
+            if (root.parent) {
+              const p = t.nodes[root.parent]
+              ax = p.x + nodeSize(p).w / 2 + 60
+              ay = p.y + nodeSize(p).h / 2 + 60
+            } else {
+              const tb = boundsOf(t, hiddenSet(t))
+              ax = tb.minX
+              ay = tb.maxY + 70
+            }
+            const dx = ax - pb.minX
+            const dy = ay - pb.minY
+            for (const n of Object.values(nodes)) {
+              n.x = Math.round((n.x || 0) + dx)
+              n.y = Math.round((n.y || 0) + dy)
+            }
+            t.focusId = rootId
+            t.updatedAt = Date.now()
+            return rootId
+          }, { label: '粘贴子树' })
+
+          if (pasted) {
+            setSel(pasted)
+            setError(
+              '已粘贴到「' + (getTree(docRef.current) || {}).name + '」' +
+              (bundle.cut ? '（剪切）' : ''),
+            )
+            setTimeout(() => setError(''), 2000)
+          }
+          return pasted
+        },
+        [commit],
+      )
+
       // -------------------------------------------------------- 右键菜单
 
       const openMenu = useCallback((event, node) => {
@@ -1394,6 +1993,9 @@ window.__ModuleLoader__.load({
         const onDown = (event) => {
           const target = event.target
           if (target && typeof target.closest === 'function' && target.closest('.wt-menu')) return
+          // 点在弹出菜单的触发行自身（例如项目下拉里的一行）也不关，
+          // 否则右键打开的子菜单会被这一行自己的 mousedown 立刻关掉。
+          if (target && typeof target.closest === 'function' && target.closest('[data-tree],[data-act]')) return
           setMenu(null)
         }
         const onResize = () => setMenu(null)
@@ -1464,6 +2066,56 @@ window.__ModuleLoader__.load({
             addProject()
             return
           }
+          if (act === 'newChildProject') {
+            const parentId = item.getAttribute('data-id') || null
+            setMenu(null)
+            addProject(parentId)
+            return
+          }
+          if (act === 'renameTree') {
+            const tid = item.getAttribute('data-id')
+            setMenu(null)
+            if (tid) {
+              // 切到目标树再进入重命名，避免改错树
+              const target = doc && doc.trees ? doc.trees.find((x) => x.id === tid) : null
+              if (target) {
+                if (!tree || tree.id !== tid) switchTree(tid)
+                setRenaming(true)
+              }
+            }
+            return
+          }
+          if (act === 'deleteTree') {
+            const tid = item.getAttribute('data-id')
+            setMenu(null)
+            if (tid) deleteTree(tid)
+            return
+          }
+          if (act === 'mergeTree') {
+            const tid = item.getAttribute('data-id')
+            setMenu(null)
+            // 直接把整棵树并进当前树，作为顶层根（不挂到具体节点下）
+            if (tid) mergeTreeInto(tid, null)
+            return
+          }
+          if (act === 'moveTreeTo') {
+            // 把某棵树挂到另一棵下（分级），或提到根级（data-parent 为空）
+            // ★ 注意：这里不能用 data-tree —— 上面的「切树」分支会先截胡。
+            const tid = item.getAttribute('data-move-tree')
+            const pid = item.getAttribute('data-parent') || null
+            setMenu(null)
+            if (tid) setTreeParent(tid, pid)
+            return
+          }
+          if (act === 'toggleTreeFold') {
+            const tid = item.getAttribute('data-id')
+            setMenu((prev) => {
+              const folded = Object.assign({}, (prev && prev.folded) || {})
+              folded[tid] = !folded[tid]
+              return prev ? Object.assign({}, prev, { folded }) : prev
+            })
+            return
+          }
           if (act === 'refreshSessions') {
             setMenu(null)
             void loadSessions()
@@ -1480,6 +2132,29 @@ window.__ModuleLoader__.load({
             setMenu({ type: 'links', x: menu.x, y: menu.y, id: menu.id })
             return
           }
+          if (act === 'copySubtree') {
+            const id = menu.id
+            setMenu(null)
+            copySubtree(id, false)
+            return
+          }
+          if (act === 'cutSubtree') {
+            const id = menu.id
+            setMenu(null)
+            copySubtree(id, true)
+            return
+          }
+          if (act === 'pasteRoot') {
+            setMenu(null)
+            if (clip) pasteSubtree(clip, null)
+            return
+          }
+          if (act === 'pasteInto') {
+            const id = menu.id
+            setMenu(null)
+            if (clip) pasteSubtree(clip, id)
+            return
+          }
 
           const id = menu.id
           runMenuActionRef.current(act, id)
@@ -1490,6 +2165,8 @@ window.__ModuleLoader__.load({
       }, [
         menu,
         tree,
+        doc,
+        clip,
         switchTree,
         addProject,
         loadSessions,
@@ -1497,20 +2174,52 @@ window.__ModuleLoader__.load({
         unlinkSession,
         openSession,
         setMenu,
+        deleteTree,
+        mergeTreeInto,
+        setTreeParent,
+        copySubtree,
+        pasteSubtree,
       ])
 
       // -------------------------------------------------------- 键盘
+      //
+      // ★ 必须挂在 document 上，不能挂在画布 div 上。
+      // 挂在画布上时只有画布持焦点才收得到 keydown，而用户点过工具栏按钮、
+      // 输入框、菜单之后焦点就跑了 —— 这就是「Ctrl+Z 没效果」的真正原因。
 
       const onKeyDown = useCallback(
         (event) => {
           if (editing) return
+          // 焦点在输入框/文本域里时不抢（除了明确的撤销）。
+          const tag = event.target && event.target.tagName
+          const inField = tag === 'INPUT' || tag === 'TEXTAREA' || (event.target && event.target.isContentEditable)
           const meta = event.ctrlKey || event.metaKey
+          const key = String(event.key || '').toLowerCase()
 
-          if (meta && event.key.toLowerCase() === 'z') {
+          if (meta && key === 'z' && !event.shiftKey) {
+            if (inField) return // 输入框里让浏览器自己撤销
             event.preventDefault()
             undo()
             return
           }
+          if (inField) return
+
+          // 复制 / 剪切 / 粘贴（只在面板内部、且有选中节点时接管）
+          if (meta && (key === 'c' || key === 'x')) {
+            if (!sel || !tree || !tree.nodes[sel]) return
+            event.preventDefault()
+            copySubtree(sel, key === 'x')
+            return
+          }
+          if (meta && key === 'v') {
+            if (!clip) return
+            const win = typeof window !== 'undefined' && window.getSelection && window.getSelection()
+            if (win && String(win).length && !sel) return // 有文字选区时别抢
+            event.preventDefault()
+            pasteSubtree(clip, sel)
+            return
+          }
+
           if (!sel || !tree) return
           const node = tree.nodes[sel]
           if (!node) return
@@ -1543,7 +2252,8 @@ window.__ModuleLoader__.load({
           }
           if (event.key === 'Escape') {
             event.preventDefault()
-            if (expanded) setExpanded(false)
+            if (menu) setMenu(null)
+            else if (expanded) setExpanded(false)
             else setSel(null)
             return
           }
@@ -1564,8 +2274,17 @@ window.__ModuleLoader__.load({
             if (list[idx + 1]) setFocus(list[idx + 1])
           }
         },
-        [createChild, createSibling, editing, expanded, removeNode, sel, setFocus, toggleDone, tree, undo],
+        [
+          clip, createChild, createSibling, editing, expanded, menu, pasteSubtree,
+          removeNode, sel, setFocus, toggleDone, tree, undo, copySubtree,
+        ],
       )
+
+      useEffect(() => {
+        // 只在面板处于挂载状态时接管。capture 阶段，先于页面其它监听。
+        document.addEventListener('keydown', onKeyDown, false)
+        return () => document.removeEventListener('keydown', onKeyDown, false)
+      }, [onKeyDown])
 
       // -------------------------------------------------------- 渲染
 
@@ -1729,15 +2448,16 @@ window.__ModuleLoader__.load({
                     countDescendants(tree, node.id),
                   )
                 : null,
-              // 关联对话色块：点它是「跳转」，不是「选中」。
+              // 关联对话按钮：点它是「跳转」，不是「选中」。
               !isEditing && linkCount
                 ? h(
                     'span',
                     {
                       className: 'wt-link',
                       title:
-                        '跳到关联对话' +
-                        (linkCount > 1 ? '（共 ' + linkCount + ' 个，点击打开第 1 个）' : ''),
+                        (linkCount > 1
+                          ? '关联了 ' + linkCount + ' 段对话 · 点击打开第 1 段'
+                          : '关联的对话：' + (node.links[0].title || '') + ' · 点击跳转'),
                       onMouseDown: (event) => {
                         event.stopPropagation()
                         event.preventDefault()
@@ -1749,6 +2469,7 @@ window.__ModuleLoader__.load({
                         if (first) void openSession(first.id)
                       },
                     },
+                    h(ChatGlyph, { size: 12 }),
                     linkCount > 1 ? h('span', { className: 'cnt' }, linkCount) : null,
                   )
                 : null,
@@ -1814,12 +2535,19 @@ window.__ModuleLoader__.load({
       // 项目下拉：自绘，避免原生 select 在 Windows 上强制白底
       // 菜单项一律只用 data-* 标注意图，点击由挂载后的原生监听派发，
       // 完全绕开 React 合成事件（这条路上踩了两次坑）。
-      const menuRow = (key, label, hint, danger, extraClass, attrs) =>
-        h(
+      //
+      // ★ key 和 data-act 必须分开：
+      //   同一个菜单里可能有多行同 act（例如多个「归到某树」），
+      //   如果 React key 也用 act，就会重复 key，React 只保留第一行，
+      //   后面的点击全部落空。所以 React key 单独用唯一值。
+      let menuRowSeq = 0
+      const menuRow = (key, label, hint, danger, extraClass, attrs) => {
+        menuRowSeq += 1
+        return h(
           'button',
           Object.assign(
             {
-              key,
+              key: key + '#' + menuRowSeq,
               type: 'button',
               'data-act': key,
               className: 'wt-menu-item' + (danger ? ' danger' : '') + (extraClass || ''),
@@ -1829,6 +2557,27 @@ window.__ModuleLoader__.load({
           h('span', { className: 'wt-menu-name' }, label),
           hint ? h('span', { className: 'key' }, hint) : null,
         )
+      }
+
+      // 项目下拉：按 parentTreeId 分级显示，像文件管理器一样缩进。
+      // 每行可以折叠；右键单行出「重命名 / 删除 / 合并 / 调整层级」。
+      const treeRows = doc ? flattenTrees(doc) : []
+      const foldedMap = (menu && menu.folded) || {}
+
+      // 有折叠祖先的行不显示
+      const visibleTreeRows = (() => {
+        const out = []
+        const hiddenBy = new Set()
+        for (const row of treeRows) {
+          if (row.tree.parentTreeId && hiddenBy.has(row.tree.parentTreeId)) {
+            hiddenBy.add(row.tree.id)
+            continue
+          }
+          out.push(row)
+          if (foldedMap[row.tree.id]) hiddenBy.add(row.tree.id)
+        }
+        return out
+      })()
 
       const projectsEl =
         menu && menu.type === 'projects'
@@ -1838,27 +2587,122 @@ window.__ModuleLoader__.load({
                 className: 'wt-menu',
                 'data-menu': 'projects',
                 style: {
-                  left: Math.max(8, Math.min(menu.x, (window.innerWidth || 800) - 200)),
-                  top: Math.max(8, Math.min(menu.y, (window.innerHeight || 600) - 240)),
-                  minWidth: Math.max(menu.width || 150, 150),
+                  left: Math.max(8, Math.min(menu.x, (window.innerWidth || 800) - 320)),
+                  top: Math.max(8, Math.min(menu.y, (window.innerHeight || 600) - 300)),
+                  minWidth: Math.max(menu.width || 150, 230),
                 },
               },
-              (doc ? doc.trees : []).map((t) =>
-                h(
-                  'button',
-                  {
-                    key: t.id,
-                    type: 'button',
-                    'data-tree': t.id,
-                    className: 'wt-menu-item' + (tree && tree.id === t.id ? ' current' : ''),
-                  },
-                  h('span', { className: 'wt-menu-name' }, t.name),
-                  tree && tree.id === t.id ? h('span', { className: 'key' }, '✓') : null,
-                ),
+              h(
+                'div',
+                { className: 'wt-menu-scroll' },
+                visibleTreeRows.map((row) => {
+                  const t = row.tree
+                  const hasKids = treeRows.some((r) => r.tree.parentTreeId === t.id)
+                  const isFolded = Boolean(foldedMap[t.id])
+                  const isCurrent = tree && tree.id === t.id
+                  return h(
+                    'button',
+                    {
+                      key: t.id,
+                      type: 'button',
+                      'data-tree': t.id,
+                      'data-id': t.id,
+                      className: 'wt-menu-item wt-tree-row' + (isCurrent ? ' current' : ''),
+                      title: t.name + (t.mirror ? '（与另一棵树同步）' : '') + '　右键可重命名/删除/调整层级',
+                      onContextMenu: (event) => {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setMenu({ type: 'treeCtx', x: event.clientX, y: event.clientY, id: t.id })
+                      },
+                    },
+                    // 折叠箭头（只有有子级时才可点）
+                    h(
+                      'span',
+                      {
+                        className: 'wt-tree-caret' + (hasKids ? '' : ' empty'),
+                        'data-act': hasKids ? 'toggleTreeFold' : null,
+                        'data-id': hasKids ? t.id : null,
+                      },
+                      hasKids ? (isFolded ? '▸' : '▾') : '',
+                    ),
+                    // 缩进
+                    h('span', { className: 'wt-tree-indent', style: { width: row.depth * 14 } }),
+                    h('span', { className: 'wt-menu-name' }, t.name),
+                    t.mirror ? h('span', { className: 'wt-tree-badge', title: '与源树同步' }, '⇄') : null,
+                    isCurrent ? h('span', { className: 'key' }, '✓') : null,
+                  )
+                }),
               ),
               h('div', { className: 'wt-menu-sep' }),
-              menuRow('newProject', '新建项目', '＋'),
+              menuRow('newProject', '新建工作树（顶层）', '＋'),
+              menuRow(
+                'newChildProject',
+                '在「' + ((tree && tree.name) || '当前') + '」下新建子级',
+                '',
+                false,
+                '',
+                { 'data-id': tree ? tree.id : null },
+              ),
             )
+          : null
+
+      // 项目行右键 / 点「⋯」后的操作菜单
+      const treeCtxEl =
+        menu && menu.type === 'treeCtx'
+          ? (() => {
+              const target = doc && doc.trees ? doc.trees.find((t) => t.id === menu.id) : null
+              if (!target) return null
+              const others = (doc.trees || []).filter((t) => t.id !== target.id)
+              return h(
+                'div',
+                {
+                  className: 'wt-menu',
+                  'data-menu': 'treeCtx',
+                  style: {
+                    left: Math.max(8, Math.min(menu.x, (window.innerWidth || 800) - 300)),
+                    top: Math.max(8, Math.min(menu.y, (window.innerHeight || 600) - 400)),
+                    minWidth: 250,
+                  },
+                },
+                h('div', { className: 'wt-menu-title' }, target.name),
+                menuRow('renameTree', '重命名', '', false, '', { 'data-id': target.id }),
+                menuRow('newChildProject', '在此树下新建子级', '＋', false, '', { 'data-id': target.id }),
+                h('div', { className: 'wt-menu-sep' }),
+                h('div', { className: 'wt-menu-title' }, '把这个工作树归到…'),
+                menuRow('moveTreeTo', '顶层（不归属任何树）', '', false, '', {
+                  'data-move-tree': target.id,
+                  'data-parent': '',
+                }),
+                others.length
+                  ? h(
+                      'div',
+                      { className: 'wt-menu-scroll' },
+                      others.map((o) =>
+                        menuRow(
+                          'moveTreeTo',
+                          o.name,
+                          target.parentTreeId === o.id ? '✓' : '',
+                          false,
+                          '',
+                          { 'data-move-tree': target.id, 'data-parent': o.id },
+                        ),
+                      ),
+                    )
+                  : null,
+                h('div', { className: 'wt-menu-sep' }),
+                others.length
+                  ? menuRow(
+                      'mergeTree',
+                      '把「' + target.name + '」整个合并进当前树',
+                      '',
+                      false,
+                      '',
+                      { 'data-id': target.id, title: '复制它的全部节点到当前树，源树保留' },
+                    )
+                  : null,
+                menuRow('deleteTree', '删除这棵工作树', '', true, '', { 'data-id': target.id }),
+              )
+            })()
           : null
 
       const sessionsEl =
@@ -1978,6 +2822,16 @@ window.__ModuleLoader__.load({
             menuRow('sibling', '新建同级', 'Enter'),
             menuRow('toggle', isDone(menuNode) ? '标记为未完成' : '标记为已完成', '空格'),
             h('div', { className: 'wt-menu-sep' }),
+            // 跨树搬运
+            menuRow('copySubtree', '复制这棵子树', 'Ctrl+C'),
+            menuRow('cutSubtree', '剪切这棵子树', 'Ctrl+X'),
+            clip
+              ? menuRow('pasteInto', '把剪贴板粘到这里（作为下级）', 'Ctrl+V')
+              : menuRow('pasteInto', '剪贴板是空的', '', false, ' disabled'),
+            clip
+              ? menuRow('pasteRoot', '把剪贴板粘到本树顶层', '', false, '', { 'data-id': 'root' })
+              : null,
+            h('div', { className: 'wt-menu-sep' }),
             menuRow(
               'linkSession',
               '关联对话…',
@@ -1995,11 +2849,11 @@ window.__ModuleLoader__.load({
               : null,
             menuRow(
               'extract',
-              '以它为根另存为新工作树',
+              '以它为根另存为新工作树（自动同步）',
               '',
               false,
               '',
-              { 'data-id': menuNode.id, title: '复制整棵子树成一个独立项目，原树保留' },
+              { 'data-id': menuNode.id, title: '原树保留，两边内容以后互相同步；坐标各自独立' },
             ),
             menuNode.parent
               ? menuRow(
@@ -2054,18 +2908,39 @@ window.__ModuleLoader__.load({
                   },
                 },
                 h('span', { className: 'wt-proj-name' }, tree ? tree.name : '（无项目）'),
+                tree && tree.mirror
+                  ? h('span', { className: 'wt-tree-badge', title: '与源树互相同步' }, '⇄')
+                  : null,
                 h('span', { className: 'wt-caret' }, '▾'),
               ),
-          h('button', { className: 'wt-btn icon', title: '新建项目', onClick: addProject }, '＋'),
           h(
             'button',
             {
               className: 'wt-btn icon',
-              title: '重命名当前项目',
+              title: '新建工作树（顶层）',
+              onClick: () => addProject(),
+            },
+            '＋',
+          ),
+          h(
+            'button',
+            {
+              className: 'wt-btn icon',
+              title: '重命名当前工作树',
               disabled: renaming || !tree,
               onClick: () => setRenaming(true),
             },
             '✎',
+          ),
+          h(
+            'button',
+            {
+              className: 'wt-btn icon',
+              title: '撤销（Ctrl+Z）' + (undoDepth ? ' · 可撤销 ' + undoDepth + ' 步' : ' · 无可撤销'),
+              disabled: undoDepth === 0,
+              onClick: undo,
+            },
+            '↶',
           ),
           h(
             'button',
@@ -2101,6 +2976,42 @@ window.__ModuleLoader__.load({
               { className: 'wt-banner' },
               h('span', { style: { flex: 1 } }, '另一处改过，本次没保存'),
               h('button', { className: 'wt-btn', onClick: () => void load() }, '载入最新'),
+            )
+          : null,
+        // 剪贴板提示：有内容时才出现，点一下可以粘到顶层
+        clip
+          ? h(
+              'div',
+              { className: 'wt-clip' },
+              h('span', null, '剪贴板：' + (clip.rootText || clip.sourceTreeName || '子树') +
+                '（' + clip.count + ' 个节点' + (clip.cut ? '，已剪切' : '') + '）'),
+              h('span', { style: { flex: 1 } }),
+              h(
+                'button',
+                {
+                  className: 'wt-btn',
+                  title: '粘到当前树的顶层',
+                  onMouseDown: (event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    pasteSubtree(clip, null)
+                  },
+                },
+                '粘到顶层',
+              ),
+              h(
+                'button',
+                {
+                  className: 'wt-btn icon',
+                  title: '清空剪贴板',
+                  onMouseDown: (event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setClip(null)
+                  },
+                },
+                '×',
+              ),
             )
           : null,
         h(
@@ -2156,13 +3067,29 @@ window.__ModuleLoader__.load({
           h('span', { style: { flex: 1 } }),
           h(
             'span',
-            { title: '单击节点切换完成 · 拖动节点移动位置 · 右键出菜单 · Tab 下级 · Enter 同级 · 双击改名 · 滚轮缩放' },
+            {
+              title:
+                '单击节点切换完成 · 拖动移动 · 右键菜单 · Tab 下级 · Enter 同级 · ' +
+                '双击改名 · Ctrl+C/X/V 复制剪切粘贴 · Ctrl+Z 撤销 · 滚轮缩放',
+            },
             saving ? '保存中…' : '已保存',
           ),
+          undoDepth > 0
+            ? h(
+                'button',
+                {
+                  className: 'wt-btn icon',
+                  title: '撤销（Ctrl+Z）· 可撤销 ' + undoDepth + ' 步',
+                  style: { width: 20, height: 18, fontSize: 12 },
+                  onClick: undo,
+                },
+                '↶',
+              )
+            : null,
         ),
       )
 
-      const extras = [menuEl, projectsEl, sessionsEl, linksEl].filter(Boolean)
+      const extras = [menuEl, projectsEl, sessionsEl, linksEl, treeCtxEl].filter(Boolean)
       return extras.length ? h(React.Fragment, null, panel, ...extras) : panel
     }
 

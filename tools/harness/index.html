@@ -31,10 +31,40 @@
         focusId: 'n1',
         stack: [],
         updatedAt: Date.now(),
+      }, {
+        // 第二棵树：测「跨树复制粘贴」和「分级」
+        id: 't2',
+        name: '第二棵树',
+        roots: ['m1'],
+        nodes: {
+          m1: { id:'m1', parent:null, children:[], text:'另一棵树的根', done:false, x:100, y:100 },
+        },
+        focusId: 'm1',
+        stack: [],
+        updatedAt: Date.now(),
+      }, {
+        // 第三棵树：测「合并整棵树」
+        id: 't3',
+        name: '第三棵树',
+        roots: ['p1'],
+        nodes: {
+          p1: { id:'p1', parent:null, children:['p2'], text:'待合并的根', done:false, x:100, y:100 },
+          p2: { id:'p2', parent:'p1', children:[], text:'待合并的子', done:false, x:100, y:180 },
+        },
+        focusId: 'p1',
+        stack: [],
+        updatedAt: Date.now(),
       }],
     },
   };
   window.__mem__ = mem;
+  // 测试辅助：直接改内存 doc（用于切树 / 模拟外部改动）
+  window.__setActive__ = (treeId) => { mem.doc.activeTreeId = treeId; };
+  window.__trees__ = () => mem.doc.trees.map((t) => ({
+    id: t.id, name: t.name, n: Object.keys(t.nodes).length,
+    roots: t.roots.slice(), parentTreeId: t.parentTreeId || null,
+    mirror: t.mirror || null,
+  }));
 
   const origFetch = window.fetch;
   window.fetch = async (url, opts) => {

@@ -33,6 +33,10 @@ tools/harness/*.png
 # 本地探针脚本（读 app.asar 用的临时脚本，不进仓库）
 tools/asar-*.cjs
 
+# 一次性提交信息文件
+tools/_msg.txt
+tools/_*.cjs
+
 # 注意：以下必须提交
 #   ref/            —— DSH API 研究资料，HANDOFF 里引用它
 #   work-tree/docs/ —— 用户文档

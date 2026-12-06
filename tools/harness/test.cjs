@@ -913,6 +913,32 @@ function check(ok, msg) {
     check(tipShown && Number(tipShown.zIndex) > 1000, '提示框在最上层（z-index ' + (tipShown ? tipShown.zIndex : '?') + '）')
     check(tipShown && tipShown.bg && tipShown.bg !== 'rgba(0, 0, 0, 0)',
       '提示框背景不透明（' + (tipShown ? tipShown.bg : '?') + '）')
+
+    // ★ 阴影必须按自己的尺寸定，不能套用大菜单的值。
+    // 大菜单高几百 px，用 34px 模糊很合适；tooltip 只有 29px 高，
+    // 同样的值会让阴影面积比框本身还大 → 一大团黑晕（用户截图确认过这个 bug）。
+    const shadowInfo = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('.wt-tip'))
+      const el = els.filter((e) => {
+        const cs = getComputedStyle(e)
+        return cs.display !== 'none' && cs.visibility !== 'hidden'
+      }).pop()
+      if (!el) return null
+      const cs = getComputedStyle(el)
+      const r = el.getBoundingClientRect()
+      return { shadow: cs.boxShadow, h: r.height, w: r.width }
+    })
+    check(!!shadowInfo, '读得到提示框的阴影')
+    if (shadowInfo) {
+      // 从 box-shadow 里取出第一个模糊半径
+      const m = /rgba?\([^)]*\)\s+(-?[\d.]+)px\s+(-?[\d.]+)px\s+([\d.]+)px/.exec(shadowInfo.shadow)
+      const blur = m ? parseFloat(m[3]) : null
+      check(blur !== null && blur <= 14,
+        '提示框阴影的模糊半径足够小（' + blur + 'px，不能是菜单那种 34px）')
+      check(blur === null || blur < shadowInfo.h,
+        '阴影模糊半径小于提示框自身高度（' + blur + 'px < ' + shadowInfo.h.toFixed(0) + 'px），不会糊成一大团')
+    }
+
     // 移开后应该消失
     await page.mouse.move(5, 500)
     await sleep(400)

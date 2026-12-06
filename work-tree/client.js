@@ -1182,11 +1182,9 @@ window.__ModuleLoader__.load({
       '  --wt-green:#2f9e5b;',
       '  --wt-red:#e05252;',
       '  --wt-danger:var(--dsw-alias-state-error-primary,#e5484d);',
-      /* ★ 全插件统一的一套浮层阴影。所有「浮在内容上面的东西」
-         （菜单、tooltip、提示条）都用这一条，不许各自定义，
-         否则会出现「这个阴影重、那个轻」的观感不一致。
-         数值与右键菜单保持一致（这是用户认可的强度）。 */
-      '  --wt-shadow:0 12px 34px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.4);',
+      /* 注意：浮层阴影**不要**抽成一个共用变量。
+         大菜单（几百 px 高）和鼠标提示框（二十几 px 高）需要不同量级的阴影，
+         套同一个值会让小提示框糊成一大团黑晕。各自按自己的尺寸定。 */
       '  color:var(--wt-fg)}',
       '.wt-root{display:flex;flex-direction:column;height:100%;min-height:0;',
       '  --wt-canvas:color-mix(in srgb, #7c8496 7%, var(--wt-bg));',
@@ -1202,8 +1200,11 @@ window.__ModuleLoader__.load({
       '  padding:5px 9px;border-radius:6px;font-size:11.5px;line-height:1.5;',
       '  color:#e6e6e9;background:#2b2c31;',
       '  border:1px solid rgba(255,255,255,.16);',
-      /* 和右键菜单同一套阴影 */
-      '  box-shadow:0 12px 34px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.4);',
+      /* ★ 阴影必须按「表面尺寸」来定，不能和 400px 高的大菜单套同一个值。
+         34px 模糊半径放在 29px 高的小提示框上，阴影面积比框本身还大，
+         看起来就是一大团黑晕（用户截图确认过）。
+         这里用小得多的模糊 + 更低的浓度，观感才和菜单一致。 */
+      '  box-shadow:0 3px 9px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.22);',
       '  pointer-events:none;white-space:pre-wrap;word-break:break-word}',
       '.wt-top{display:flex;align-items:center;gap:5px;padding:7px 8px;',
       '  border-bottom:1px solid var(--wt-line);flex:none}',

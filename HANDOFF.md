@@ -67,7 +67,7 @@ C:\MyData\Develop\AI_prj\DSH\工作树插件\
 - `ctx.inject(['webServer'])` → `webServer.register({kind:'prefix', path:'/dsh-work-tree', handler})`
 - **只有一个端点**：`GET/POST /dsh-work-tree/state`
 - 写入：`mkdirSync` → 备份 `.bak` → 写 `.tmp` → `renameSync`（原子）
-- 校验：`validateDoc()` 检查 schemaVersion / 树结构 / 父子一致 / **每节点只有一个父** / **根不能同时是子** / links 形状 / x,y 数值 / 规模上限；不合法整份拒绝
+- 校验：`validateDoc()` 检查 schemaVersion / 树结构 / 父子一致 / **每节点只有一个父** / **根不能同时是子** / links 形状 / x,y 数值 / parentTreeId / mirror / 规模上限；不合法整份拒绝
 - 损坏恢复：坏文件挪成 `.corrupt-<时间戳>`，以空文档继续
 - 并发：`rev` 版本号，不匹配返回 409
 - **不做的事情**：不注册模型工具，不读会话，不提供任何导航端点（导航在 client 侧做）
@@ -78,6 +78,45 @@ C:\MyData\Develop\AI_prj\DSH\工作树插件\
   2. `sidebar.right.pane.tab` → 面板正文
   3. `conversation.session.header.actions` → 会话头部按钮
 - 单文件、无 JSX，用 `h()` 手写。改完 `node --check` 即可，无需构建
+
+### 3.1.1 ★★ 全局单例 STORE（最容易踩的架构坑）
+
+**右侧栏面板是 per-session 的** —— 每个对话各挂一个 `WorkTreeBody` 组件实例。
+
+如果让每个实例自己 `fetch` + 自己存 `rev` + 自己保存，就会出现：
+
+```
+对话 A 打开面板 → 载入 doc，rev=5
+对话 B 打开面板 → 也是 rev=5
+B 改了一下  → POST rev=5 → 服务器 rev=6
+A 再改      → POST rev=5 → 409 → 「另一处改过，本次没保存」
+```
+
+用户从头到尾只想要**一份**工作树，所以：
+
+**模块级 `STORE` 持有全部共享状态：**
+
+```js
+const STORE = {
+  doc, rev, phase, error, conflict, saving,
+  undo: [],        // 撤销栈
+  clip: null,      // 跨树剪贴板
+  expanded: false, // 全屏
+  listeners: new Set(), saveTimer, loading, refCount,
+}
+```
+
+- `setStore(patch)` → 改值 + `emitStore()` 通知所有实例
+- 组件里 `subscribeStore(() => forceRender(n => n + 1))`，只订阅不持有
+- `storeCommit` / `storeUndo` / `storeLoad` / `storePersist` / `storeScheduleSave`
+  全部是**模块级函数**，不依赖任何组件实例
+
+**每个对话仍然独立保留**（这些是纯 UI，共享反而怪）：
+`sel` 选中、`editing` 编辑中、`renaming`、`view`（缩放平移）、`panning`、
+`drag`、`menu`、`hoverEdge`、`linking`。
+
+**改这里的铁律**：任何「要落盘的」状态都必须放 STORE；
+任何「只是看着不一样」的状态才留在组件里。
 
 ### 3.2 数据模型
 
@@ -171,7 +210,7 @@ mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
 | 机制 | 位置 | 说明 |
 |---|---|---|
 | `commit(mutator, options)` | client | **所有改动的唯一入口**：clone → mutate → **镜像同步** → 记撤销 → 排 350ms 防抖保存 |
-| 撤销栈 | `undoRef` | 存 `{doc, label}`，保留 60 步，`Ctrl+Z`，**document 级监听** |
+| 撤销栈 | `STORE.undo` | 存 `{doc, label}`，保留 60 步，`Ctrl+Z`，**document 级监听** |
 | 坐标拖动 | `dragRef` + window mousemove/mouseup | 拖整个子树（`collectSubtree`） |
 | 画布平移 | `panRef` + `panning` state | 空白处按住拖 |
 | 缩放 | canvas 上 **non-passive** wheel 监听 | 必须以光标为中心 |
@@ -180,12 +219,30 @@ mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
 | **子树高亮** | `selectedSubtree` memo | 选中节点的全部后代加 `.sub` 类（浅蓝底） |
 | **另存+镜像** | `extractSubtree(rootId)` | 深拷子树 → 建 mirror + parentTreeId |
 | **从主树分离** | `detachSubtree(id)` | parent 置 null + 加进 roots；**不删任何节点** |
+| **断开单条连线** | `cutEdge(parentId, childId)` | 只断这一条边，子节点变根 |
+| **改父节点** | `reparent(nodeId, newParentId)` | 先摘旧父，再挂新父；**拒绝成环** |
 | **整树合并** | `mergeTreeInto(treeId)` | 复制源树全部节点进当前树（换新 id），源树归入分级 |
 | **跨树复制/粘贴** | `copySubtree` / `pasteSubtree` | 内存剪贴板；粘贴时全部换新 id |
 | **工作树分级** | `flattenTrees` / `descendantTreeIds` | 下拉框缩进显示，防成环 |
 | **关联对话读取** | `readSessionRows()` | `ctx.get('sessions').list.getSnapshot()` → 过滤 → 排序 |
 | **关联对话跳转** | `openSession(id)` | `ctx.get('uiWorkspace').openSession(id)`，同步，需 try/catch |
+| **自绘 tooltip** | `installTipDelegation()` | 全局委托，`data-tip` 属性，见 §4.13 |
 | 尺寸计算 | `nodeSize(node)` | 返回 `{w,h,rows}`，宽度按最长行，高度按行数 |
+
+### 3.4.1 连线断开 / 改父节点的交互设计
+
+**连线断开**（用户担心误操作，所以做了三层保护）：
+1. 透明的 44×44 `.wt-edge-hit` 热区盖在每条连线中点，鼠标靠近才触发
+2. `×` 按钮默认 `opacity:0` + **`pointer-events:none`**（点了也没反应，只是看不见）
+3. 只有热区被 hover 时才加 `.show` 类，这时 `pointer-events:auto` 才能点
+
+所以「想拖动节点却点到 ×」这种情况在结构上不可能发生 —— 按钮在没 hover 时根本不接收事件。
+
+**改父节点**：节点上方 `^` 按钮 → 进入 `linking` 模式 →
+所有节点加虚线轮廓、光标变十字 → 点任意节点即挂到其下 → 自动退出。
+Esc 取消。`reparent()` 内部用 `collectSubtree` 检查是否挂到自己的子孙下，是则拒绝。
+
+状态：`linking = { nodeId }` 或 `null`；`.wt-root.wt-linking` 控制视觉提示。
 
 ### 3.5 节点尺寸与换行（重要）
 
@@ -294,6 +351,40 @@ host.innerHTML = ''; root.render(...)
 `NotFoundError: Failed to execute 'removeChild'`，并让后续所有交互静默失效。
 **切树要走界面下拉**（`switchTo()` 辅助函数），不要直接改内存 + 重挂。
 
+### 4.13 ★ tooltip 只闪黑框不出字 —— 原生 title 的合成层竞态
+原生 `title` 的提示框由浏览器画在窗口最上层，和我们自己的固定定位层
+（全屏 `z-index`、菜单 `z-index:10000`）抢合成层，表现为
+**先闪一个空的黑色框，要再 hover 一次才出文字**。这是浏览器内部行为，CSS 治不好。
+
+修复：全部改成自绘。用 `data-tip` 属性 + 全局事件委托：
+
+```js
+document.addEventListener('mouseover', onOver, true)  // 延迟 380ms 显示
+document.addEventListener('mouseout', onOut, true)
+document.addEventListener('mousedown', onDown, true)  // 点击立刻隐藏
+document.addEventListener('wheel', onScroll, true)
+```
+
+**★ 两个必须注意的点**：
+1. tooltip 的 div 挂在 `document.body` 上（不能放 `.wt-root` 里，否则被面板的
+   `overflow:hidden` 裁掉），所以 **CSS 变量取不到** → 颜色必须写死。
+2. 测量尺寸时用 `visibility:hidden` + `display:block`，
+   不要用 `display:none → block` 后立刻读 `offsetWidth`（读到的可能是 0，布局未刷新）。
+
+### 4.14 ★ Escape 的处理顺序不能放在 `if (!sel) return` 之后
+```js
+// 错误：没选中节点时，Esc 直接 return 了，全屏退不出来
+if (!sel || !tree) return
+...
+if (event.key === 'Escape') { if (expanded) setExpanded(false) }
+```
+Esc 的作用不依赖「有没有选中节点」，必须提到所有 `sel` 相关分支**之前**。
+
+### 4.15 ★ 全屏的 z-index 别开太大
+`z-index:9999` 会把宿主的顶部栏、左侧栏全盖住，用户「回不去对话界面」。
+降到 `600` 只盖主内容区，即使想不起 Esc 也能点侧栏切走。
+另外一定要给**写着字的**「退出全屏」按钮，光一个 ⤡ 图标用户找不到。
+
 ---
 
 ## 5. DSH API 事实（已实测，别重新研究）
@@ -377,7 +468,7 @@ node tools/layout-test.cjs
 ```powershell
 node tools/harness/test.cjs
 ```
-用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **95 项断言，19 组**：
+用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **139 项断言，25 组**：
 
 1. 单击切完成 / 再点取消
 2. 无勾选圈 / 无顶部垃圾桶
@@ -398,6 +489,12 @@ node tools/harness/test.cjs
 17. **跨树复制粘贴**（剪贴板提示条、挂到目标节点下、源树不变）
 18. **镜像双向同步**（源→镜像、镜像→源）
 19. **整树合并**（节点变多、内容在、源树归入分级）
+20. **全屏进入/文字退出按钮/Esc 退出（即便没选中节点）**
+21. **自绘 tooltip**（不用原生 title、悬停真出框、有文字有尺寸、背景不透明、移开消失）
+22. **连线上悬停出 ×、默认隐藏防误点、断开后节点变根且不丢数据**
+23. **节点上方 ^ 改父节点**（连线模式视觉提示、挂好自动退出）
+24. **拒绝成环**（根节点不能挂到自己的子节点下）
+25. **两个面板实例同页共存**：显示同一份数据、改一个另一个立刻同步、409 次数为 0
 
 **测试台数据结构**（`tools/harness/index.html`）：
 - `t1 测试项目`：n1 → n2, n3（主测试树）
@@ -405,6 +502,11 @@ node tools/harness/test.cjs
 - `t3 第三棵树`：p1 → p2（测合并）
 - 假 `sessions` 服务：s1/s2 可选，s3 是 blank（应被过滤）
 - `switchTo(treeId)` 辅助函数：**走界面下拉切树**，不要重挂 React root（见 §4.12）
+- `reloadFresh()` 辅助函数：测试 20 之后把内存重置成 `r1` 树（q1 → q2, q3），
+  因为前面 19 组把树改得太乱
+
+**注意**：测试 25 会在页面里手动挂第二个 React root（`#box2`）模拟另一个对话。
+这个**可以**重挂，因为它挂的是新容器，不是替换已存在的 root。
 
 **首次运行需先装依赖**（已装好，若重装机器）：
 ```powershell
@@ -465,22 +567,35 @@ $env:ELECTRON_RUN_AS_NODE='1'
 - **拖拽改父节点**（把节点拖到另一节点上认父）—— 用户提过"可以考虑"
 - 节点文字超过 8 行被裁掉（`MAX_ROWS`），无滚动/展开
 - **一行文字太长会被裁掉尾部**（因为不做自动折行，MAX_W 夹住后 `overflow:hidden`）
-- 关联多个对话时，点色块**只跳第 1 个**；要选别的得走右键「管理关联」
+- 关联多个对话时，点气泡图标**只跳第 1 个**；要选别的得走右键「管理关联」
 - 「管理关联」里取消关联的 `×` 点击区较小，且依赖 `data-unlink` 冒泡
 - 只有中文 UI（locale 有 en.json 但 UI 未接 i18n）
 - `stack` 字段是死数据，未清理
 - 无搜索 / 过滤已完成
-- 未做打包发布（`npm pack` / 插件市场）—— 用户提过"最后完全改完之后还能做成插件发布"
+- **连线断开只在连线中点一个位置**，长连线上要移过去才能触发
+- **改父节点是「点 ^ 再点目标」两步**，不支持拖拽连线（用户提过「延伸出一条线」，目前是视觉上进入连线模式，没有真的画一条跟随鼠标的线）
+- 未做打包发布（`npm pack` / 插件市场）
+
+### 用户明确提过的长期方向（**别擅自开工**）
+
+> 「我的最终需求应该是我可能会把这一整个工作树的所有功能打包成一个 app，
+> 而不是一直成为寄宿在 DSH 的插件里……但 DSH 的插件部分仍然保留一些功能，
+> 但是这些我都还没想好……我现在给你说这么多不是让你现在就打包，一定不要擅自操作。」
+
+所以：**独立成 app 是长期方向，但用户明确说"还没想好""不要现在打包"**。
+不要主动做打包、不要提议架构迁移，除非他再次明确要求。
 
 ---
 
 ## 8. 下一步建议
 
 按用户历史偏好排序：
-1. **拖拽改父节点**（用户明显想要"图"的感觉）
+1. **拖拽连线改父节点**（现在是点 ^ 再点目标，用户原话想要「延伸出一条线」）
 2. 多关联对话的选择器（现在只能跳第 1 个）
 3. 搜索 / 过滤
 4. 清理 `stack` 死字段
+
+⚠️ 不要再提「拖拽改父节点」—— 本轮已用 `^` + 连线模式实现了，只是形式不是拖拽。
 
 ---
 

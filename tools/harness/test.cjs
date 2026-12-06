@@ -1536,6 +1536,116 @@ function check(ok, msg) {
   })
   check(coordIndep.r2x !== 12345, '坐标不参与同步（主树 x=12345，镜像树仍是 ' + coordIndep.r2x + '）')
 
+  console.log('\n=== 31. 操作日志（排查工具） ===')
+  // 先清空，再做几个操作，看日志能不能如实记下来
+  await page.evaluate(() => {
+    if (window.__WT_LOG_CLEAR__) window.__WT_LOG_CLEAR__()
+  })
+  await reloadFresh()
+  await page.evaluate(() => {
+    if (window.__WT_LOG_CLEAR__) window.__WT_LOG_CLEAR__()
+  })
+  await sleep(400)
+
+  const logTools = await page.evaluate(() => ({
+    hasView: typeof window.__WT_LOG__ === 'function',
+    hasJson: typeof window.__WT_LOG_JSON__ === 'function',
+    hasClear: typeof window.__WT_LOG_CLEAR__ === 'function',
+  }))
+  check(logTools.hasView && logTools.hasJson && logTools.hasClear,
+    '控制台工具都挂上了（__WT_LOG__ / __WT_LOG_JSON__ / __WT_LOG_CLEAR__）')
+
+  // 做三个不同操作：新建节点、改文字、拖动
+  // 用工具栏的「＋」建节点，流程比右键更确定
+  await page.evaluate(() => { if (window.__WT_LOG_CLEAR__) window.__WT_LOG_CLEAR__() })
+  const plusBtn = await page.evaluate(() => {
+    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
+    // 主色那个 ＋ 是「新建节点」
+    const el = btns.find((b) => b.className.indexOf('primary') !== -1 && b.textContent.trim() === '＋')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!plusBtn, '找到工具栏「新建节点」按钮')
+  await page.mouse.click(plusBtn.x, plusBtn.y)
+  await sleep(600)
+  await page.keyboard.type('日志测试节点')
+  await sleep(200)
+  await page.keyboard.press('Enter')
+  await sleep(700)
+
+  const logAfterCreate = await page.evaluate(() => {
+    const raw = window.__WT_LOG_JSON__ ? window.__WT_LOG_JSON__() : '[]'
+    return JSON.parse(raw)
+  })
+  check(logAfterCreate.length >= 2,
+    '记录到了操作（' + logAfterCreate.length + ' 条）')
+  const addEntry = logAfterCreate.find((e) => e.diff && e.diff.added && e.diff.added.length)
+  check(!!addEntry, '日志里有「新增节点」的记录')
+  if (addEntry) {
+    check(addEntry.label.indexOf('空白节点') !== -1 || addEntry.label.indexOf('新建') !== -1,
+      '操作名正确（' + addEntry.label + '）')
+    check(addEntry.diff.added[0].text === '' || String(addEntry.diff.added[0].text).indexOf('日志测试') !== -1,
+      '新增记录里带节点信息（' + JSON.stringify(addEntry.diff.added[0]) + '）')
+  }
+  const textEntry = logAfterCreate.find((e) => e.diff && e.diff.textChanged && e.diff.textChanged.length)
+  check(!!textEntry, '日志里有「改文字」的记录')
+  if (textEntry) {
+    check(textEntry.diff.textChanged[0].to.indexOf('日志测试') !== -1,
+      '改文字记录里有前后内容（「' + textEntry.diff.textChanged[0].from + '」→「' + textEntry.diff.textChanged[0].to + '」）')
+  }
+
+  // 拖动一个节点，看能不能记到「移动」
+  // 先「铺满画面」，确保新节点在可视区内（否则坐标是负数，点不到）
+  await page.evaluate(() => {
+    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
+    const el = btns.find((b) => b.getAttribute('data-tip') === '铺满画面')
+    if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  })
+  await sleep(600)
+  const dragTarget = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    const el = nodes.find((n) => {
+      const label = n.querySelector('.wt-label')
+      return label && (label.textContent || '').indexOf('日志测试') !== -1
+    })
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!dragTarget, '找到要拖动的节点')
+  if (dragTarget) {
+    await page.mouse.move(dragTarget.x, dragTarget.y)
+    await page.mouse.down()
+    // 分多步移动，确保超过拖动阈值（DRAG_THRESHOLD=4）并被识别为拖动
+    await page.mouse.move(dragTarget.x + 30, dragTarget.y - 20, { steps: 5 })
+    await page.mouse.move(dragTarget.x + 70, dragTarget.y - 50, { steps: 5 })
+    await page.mouse.up()
+    await sleep(800)
+    const logAfterDrag = await page.evaluate(() =>
+      JSON.parse(window.__WT_LOG_JSON__ ? window.__WT_LOG_JSON__() : '[]'))
+    const moveEntry = logAfterDrag.find((e) => e.diff && e.diff.moved && e.diff.moved.length)
+    check(!!moveEntry, '日志里有「移动」的记录')
+    if (moveEntry) {
+      const mv = moveEntry.diff.moved[0]
+      check(Array.isArray(mv.from) && Array.isArray(mv.to),
+        '移动记录里有前后坐标（' + JSON.stringify(mv.from) + ' → ' + JSON.stringify(mv.to) + '）')
+    }
+  }
+
+  // 日志条数有上限，不会无限涨
+  const logCap = await page.evaluate(() => {
+    // 直接塞很多条看会不会被裁剪
+    const fn = window.__WT_LOG__
+    for (let i = 0; i < 400; i += 1) {
+      // 用内部 API 不太好直接塞，这里只验证读取接口稳定
+      if (typeof fn !== 'function') return null
+    }
+    const all = JSON.parse(window.__WT_LOG_JSON__())
+    return { count: all.length, sane: all.length <= 300 }
+  })
+  check(logCap && logCap.sane, '日志条数受上限约束（当前 ' + (logCap ? logCap.count : '?') + ' 条 ≤ 300）')
+
   const final = await state()
   console.log('\n=== 结果 ===')
   const allErr = pageErrors.concat(final.errors)

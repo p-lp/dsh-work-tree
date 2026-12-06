@@ -563,12 +563,30 @@ window.__ModuleLoader__.load({
         const isNew = !keep
         const dst = keep || { id, x: undefined, y: undefined, _newPos: true }
         const keepCollapsed = keep ? keep.collapsed : undefined
+        const oldParent = keep ? keep.parent : undefined
         copyNodeContent(dst, src)
         // 折叠状态不从源树同步过来
         if (keepCollapsed !== undefined) dst.collapsed = keepCollapsed
         else if (isNew) dst.collapsed = false
-        dst.parent = id === rootId ? rootParentId : src.parent
+        const newParent = id === rootId ? rootParentId : src.parent
+        dst.parent = newParent
         dst.children = Array.isArray(src.children) ? src.children.slice() : []
+
+        // ★★ 父节点变了 → 需要按新父节点重新找位置。
+        //
+        // 为什么必须这么做（用户报的 bug）：
+        // 一个孤节点同步到主树时是摆在「镜像根附近」的；
+        // 后来用户在子树里把它连到某个父节点下，这个节点的内容会同步，
+        // 但坐标如果不动，它就会永远停在孤节点时代的位置 ——
+        // 实测离它的父节点有 728px 远，明显不对。
+        //
+        // 只在「父节点真的变了」时重摆，避免用户每次编辑文字节点都乱跳。
+        if (!isNew && oldParent !== newParent) {
+          dst._newPos = true
+          // 断开成根节点时，别让它在图的中央乱飞，保留原位置更自然
+          if (newParent === null || newParent === undefined) dst._newPos = false
+        }
+
         targetTree.nodes[id] = dst
         // 它现在挂在子树里了，就不该还留在 roots 里
         const rx = targetTree.roots.indexOf(id)
@@ -1514,6 +1532,173 @@ window.__ModuleLoader__.load({
       refCount: 0,
     }
 
+    // ------------------------------------------------------------ 操作日志
+    //
+    // 为什么要有这个东西：
+    // 用户带着 bug 来找我时说「我刚才测了几下，A 节点位置不对」——
+    // 而我看不到他做了什么。撤销栈只在内存里，刷新就没。
+    //
+    // 这不是给用户看的功能，是**排查工具**：
+    //   - 环形缓冲，最多留 300 条，不占内存
+    //   - 每次 commit 记一条：操作名、前后差异（新增/删除/改文字/换父/移动）
+    //   - 挂在 window.__WT_LOG__ 上，浏览器控制台随时可看 / 可导出
+    //   - window.__WT_LOG_ON__ 控制开关（默认开，因为开销很小）
+    //
+    // 用法（F12 控制台）：
+    //   __WT_LOG__()            看全部
+    //   __WT_LOG__({tail:20})   看最近 20 条
+    //   __WT_LOG_JSON__()       导出成 JSON 字符串，可以贴给我
+    //   __WT_LOG_CLEAR__()      清空
+
+    const LOG_MAX = 300
+    const LOG = []
+
+    function logNodeBrief(node) {
+      if (!node) return null
+      return {
+        id: node.id,
+        text: String(node.text || '').slice(0, 40),
+        parent: node.parent || null,
+        x: typeof node.x === 'number' ? Math.round(node.x) : null,
+        y: typeof node.y === 'number' ? Math.round(node.y) : null,
+        done: Boolean(node.done),
+        links: Array.isArray(node.links) ? node.links.length : 0,
+      }
+    }
+
+    /** 对比前后两份 doc，算出这次操作改了什么。 */
+    function diffDocs(before, after) {
+      if (!before || !after) return { note: '文档为空' }
+      const bTrees = new Map((before.trees || []).map((t) => [t.id, t]))
+      const aTrees = new Map((after.trees || []).map((t) => [t.id, t]))
+      const out = {}
+      // 树级变化
+      const addedTrees = [...aTrees.keys()].filter((id) => !bTrees.has(id))
+      const removedTrees = [...bTrees.keys()].filter((id) => !aTrees.has(id))
+      if (addedTrees.length) {
+        out.treesAdded = addedTrees.map((id) => ({
+          id, name: aTrees.get(id).name, parentTreeId: aTrees.get(id).parentTreeId || null,
+        }))
+      }
+      if (removedTrees.length) {
+        out.treesRemoved = removedTrees.map((id) => ({ id, name: bTrees.get(id).name }))
+      }
+
+      // 节点级变化（跨所有树）
+      const added = []
+      const removed = []
+      const textChanged = []
+      const parentChanged = []
+      const moved = []
+      const linksChanged = []
+      const doneChanged = []
+
+      for (const [tid, at] of aTrees) {
+        const bt = bTrees.get(tid)
+        const an = at.nodes || {}
+        const bn = (bt && bt.nodes) || {}
+        for (const id of Object.keys(an)) {
+          const a = an[id]
+          const b = bn[id]
+          if (!b) { added.push({ tree: at.name, ...logNodeBrief(a) }); continue }
+          if (String(a.text || '') !== String(b.text || '')) {
+            textChanged.push({ tree: at.name, id, from: String(b.text || '').slice(0, 40), to: String(a.text || '').slice(0, 40) })
+          }
+          if ((a.parent || null) !== (b.parent || null)) {
+            const nameOf = (pid) => (pid && an[pid] ? String(an[pid].text || '').slice(0, 20) : null)
+            parentChanged.push({
+              tree: at.name, id, text: String(a.text || '').slice(0, 20),
+              from: { id: b.parent || null, text: nameOf(b.parent) },
+              to: { id: a.parent || null, text: nameOf(a.parent) },
+            })
+          }
+          if (Math.round(a.x) !== Math.round(b.x) || Math.round(a.y) !== Math.round(b.y)) {
+            moved.push({
+              tree: at.name, id, text: String(a.text || '').slice(0, 20),
+              from: [Math.round(b.x), Math.round(b.y)], to: [Math.round(a.x), Math.round(a.y)],
+            })
+          }
+          const bc = Array.isArray(b.links) ? b.links.length : 0
+          const ac = Array.isArray(a.links) ? a.links.length : 0
+          if (bc !== ac) linksChanged.push({ tree: at.name, id, text: String(a.text || '').slice(0, 20), from: bc, to: ac })
+          if (Boolean(a.done) !== Boolean(b.done)) {
+            doneChanged.push({ tree: at.name, id, text: String(a.text || '').slice(0, 20), done: Boolean(a.done) })
+          }
+        }
+        for (const id of Object.keys(bn)) {
+          if (!an[id]) removed.push({ tree: at.name, ...logNodeBrief(bn[id]) })
+        }
+      }
+
+      if (added.length) out.added = added
+      if (removed.length) out.removed = removed
+      if (textChanged.length) out.textChanged = textChanged
+      if (parentChanged.length) out.parentChanged = parentChanged
+      if (moved.length) out.moved = moved
+      if (linksChanged.length) out.linksChanged = linksChanged
+      if (doneChanged.length) out.doneChanged = doneChanged
+      return out
+    }
+
+    function wtLog(label, diff, extra) {
+      if (typeof window === 'undefined') return
+      if (window.__WT_LOG_OFF__ === true) return
+      try {
+        const entry = {
+          t: new Date().toISOString(),
+          label: label || '操作',
+          ...(extra || {}),
+          diff: diff || {},
+        }
+        LOG.push(entry)
+        if (LOG.length > LOG_MAX) LOG.shift()
+        // 同时在控制台打一行摘要，方便对着看
+        const parts = []
+        const d = entry.diff
+        if (d.treesAdded) parts.push('新建树 ' + d.treesAdded.length)
+        if (d.treesRemoved) parts.push('删除树 ' + d.treesRemoved.length)
+        if (d.added) parts.push('新增节点 ' + d.added.length)
+        if (d.removed) parts.push('删除节点 ' + d.removed.length)
+        if (d.parentChanged) parts.push('换父 ' + d.parentChanged.length)
+        if (d.textChanged) parts.push('改文字 ' + d.textChanged.length)
+        if (d.moved) parts.push('移动 ' + d.moved.length)
+        if (d.linksChanged) parts.push('关联变化 ' + d.linksChanged.length)
+        if (d.doneChanged) parts.push('完成度 ' + d.doneChanged.length)
+        console.info('[工作树] ' + entry.label + (parts.length ? ' · ' + parts.join(' · ') : ''))
+      } catch (err) {
+        console.warn('[工作树] 写日志失败', err)
+      }
+    }
+
+    /** 控制台入口 */
+    function installLogTools() {
+      if (typeof window === 'undefined') return
+      if (window.__WT_LOG__) return
+      window.__WT_LOG__ = (opts) => {
+        const tail = opts && typeof opts.tail === 'number' ? opts.tail : LOG.length
+        const slice = LOG.slice(Math.max(0, LOG.length - tail))
+        // 控制台里用 console.table 看得更清楚
+        if (console.table) {
+          console.table(slice.map((e) => ({
+            时间: e.t.slice(11, 23),
+            操作: e.label,
+            变化: JSON.stringify(e.diff).slice(0, 120),
+          })))
+        }
+        return slice
+      }
+      window.__WT_LOG_JSON__ = () => JSON.stringify(LOG, null, 2)
+      window.__WT_LOG_CLEAR__ = () => { LOG.length = 0; console.info('[工作树] 日志已清空') }
+      window.__WT_LOG_OFF__ = false
+      console.info(
+        '[工作树] 操作日志已就绪。控制台可用：\n' +
+        '  __WT_LOG__()          查看全部（或 __WT_LOG__({tail:20}) 看最近 20 条）\n' +
+        '  __WT_LOG_JSON__()     导出 JSON（贴给 AI 排查用）\n' +
+        '  __WT_LOG_CLEAR__()    清空\n' +
+        '  __WT_LOG_OFF__ = true 关闭记录',
+      )
+    }
+
     function emitStore() {
       for (const fn of Array.from(STORE.listeners)) {
         try {
@@ -1619,6 +1804,19 @@ window.__ModuleLoader__.load({
         } catch (err) {
           setStore({ error: '同步失败：' + String((err && err.message) || err) })
         }
+      }
+      // ★ 记录操作日志（含同步后的最终结果，这样能看到同步把什么改坏了）
+      try {
+        const diff = diffDocs(prev, next)
+        const treeBefore = (prev.trees || []).find((t) => t.id === prev.activeTreeId)
+        const treeAfter = (next.trees || []).find((t) => t.id === next.activeTreeId)
+        wtLog((options && options.label) || '操作', diff, {
+          tree: treeAfter ? treeAfter.name : null,
+          treeChangedFrom: treeBefore && treeAfter && treeBefore.id !== treeAfter.id
+            ? treeBefore.name : undefined,
+        })
+      } catch (err) {
+        console.warn('[工作树] 日志记录失败', err)
       }
       if (!options || options.undo !== false) {
         STORE.undo.push({ doc: prev, label: (options && options.label) || '操作' })
@@ -4070,6 +4268,12 @@ window.__ModuleLoader__.load({
           installTipDelegation()
         } catch (err) {
           console.warn('[dsh-work-tree] tooltip 初始化失败:', err)
+        }
+        // 操作日志工具挂到 window 上，方便出问题时在控制台导出给我
+        try {
+          installLogTools()
+        } catch (err) {
+          console.warn('[dsh-work-tree] 操作日志初始化失败:', err)
         }
         try {
           console.info('[dsh-work-tree] client ready — 右侧栏「工作树」面板已注册')

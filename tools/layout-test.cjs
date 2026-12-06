@@ -738,6 +738,103 @@ console.log('\n=== 30. 「断开连线」和「删除节点」要区分开（用
     '主树里真正删除节点时，镜像树里的也跟着删掉了')
 }
 
+// ---------------------------------------------------------------- 31. 父节点变了要重摆
+console.log('\n=== 31. 父节点变化后同步位置要跟着走（用户报的 bug） ===')
+{
+  // 真实场景：主项目 65 节点，其中「工作树插件」是镜像根(274,163)，
+  // 「摆放位置不要同步」在 (797,531)。
+  // 「子树孤节点3」作为孤节点同步过来时摆在镜像根附近 (149,198)，
+  // 后来连到「摆放位置不要同步」下 —— 但它一直停在老位置，离父节点 728px。
+  function mkDoc() {
+    return {
+      trees: [
+        {
+          id: 'MAIN', roots: ['root'], parentTreeId: null, mirror: null,
+          nodes: {
+            root: { id: 'root', parent: null, children: ['sub'], text: '2026-12-5', done: false, collapsed: false, links: [], x: 328, y: 0, createdAt: 1 },
+            sub: { id: 'sub', parent: 'root', children: ['pnode'], text: '工作树插件', done: false, collapsed: false, links: [], x: 274, y: 163, createdAt: 1 },
+            pnode: { id: 'pnode', parent: 'sub', children: [], text: '摆放位置不要同步', done: false, collapsed: false, links: [], x: 797, y: 531, createdAt: 1 },
+          },
+        },
+        {
+          id: 'MIR', roots: ['sub'], parentTreeId: 'MAIN',
+          mirror: { treeId: 'MAIN', nodeId: 'sub' },
+          nodes: {
+            sub: { id: 'sub', parent: null, children: ['pnode'], text: '工作树插件', done: false, collapsed: false, links: [], x: 301, y: -5, createdAt: 1 },
+            pnode: { id: 'pnode', parent: 'sub', children: [], text: '摆放位置不要同步', done: false, collapsed: false, links: [], x: 798, y: 341, createdAt: 1 },
+          },
+        },
+      ],
+    }
+  }
+  const dist = (a, b) => Math.round(Math.hypot(a.x - b.x, a.y - b.y))
+
+  // 场景 A：新建孤节点 → 摆镜像根附近
+  const docA = mkDoc()
+  docA.trees[1].nodes.orph1 = { id: 'orph1', parent: null, children: [], text: '子树孤节点2', done: false, collapsed: false, links: [], x: 763, y: 127, createdAt: 2 }
+  docA.trees[1].roots.push('orph1')
+  syncMirrors(docA, 'MIR')
+  const orphanPlaced = docA.trees[0].nodes.orph1
+  check(!!orphanPlaced, '孤节点同步到了主树')
+  check(dist(orphanPlaced, docA.trees[0].nodes.sub) < 200,
+    '孤节点摆在镜像根附近（距离 ' + dist(orphanPlaced, docA.trees[0].nodes.sub) + 'px）')
+
+  // 场景 B：孤节点第一次连上父节点 → 改到父节点附近
+  const docB = mkDoc()
+  docB.trees[1].nodes.orph3 = { id: 'orph3', parent: null, children: [], text: '子树孤节点3', done: false, collapsed: false, links: [], x: 799, y: 454, createdAt: 2 }
+  docB.trees[1].roots.push('orph3')
+  syncMirrors(docB, 'MIR')
+  const beforeB = docB.trees[0].nodes.orph3
+  const distBefore = dist(beforeB, docB.trees[0].nodes.sub)
+  // 连到 pnode 下
+  const mirB = docB.trees[1]
+  mirB.nodes.orph3.parent = 'pnode'
+  mirB.nodes.pnode.children.push('orph3')
+  mirB.roots = mirB.roots.filter((r) => r !== 'orph3')
+  syncMirrors(docB, 'MIR')
+  const afterB = docB.trees[0].nodes.orph3
+  const distAfter = dist(afterB, docB.trees[0].nodes.pnode)
+  check(afterB.parent === 'pnode', '父子关系同步过去了')
+  check(distAfter < 200,
+    '★第一次连上父节点后，位置改到父节点附近（从 ' + distBefore + 'px 变成 ' + distAfter + 'px）')
+
+  // 场景 C：换父节点（b 从 a 改挂到 c）→ 改到新父附近
+  const docC = mkDoc()
+  const mirC = docC.trees[1]
+  mirC.nodes.na = { id: 'na', parent: 'pnode', children: ['nb'], text: 'a', done: false, collapsed: false, links: [], x: 149, y: 397, createdAt: 2 }
+  mirC.nodes.nb = { id: 'nb', parent: 'na', children: [], text: 'b', done: false, collapsed: false, links: [], x: 142, y: 472, createdAt: 2 }
+  mirC.nodes.nc = { id: 'nc', parent: 'pnode', children: [], text: 'c', done: false, collapsed: false, links: [], x: 317, y: 383, createdAt: 2 }
+  mirC.nodes.pnode.children = ['na', 'nc']
+  syncMirrors(docC, 'MIR')
+  const bUnderA = docC.trees[0].nodes.nb
+  const distUnderA = dist(bUnderA, docC.trees[0].nodes.na)
+  // 改挂到 c
+  mirC.nodes.nb.parent = 'nc'
+  mirC.nodes.na.children = []
+  mirC.nodes.nc.children = ['nb']
+  syncMirrors(docC, 'MIR')
+  const bUnderC = docC.trees[0].nodes.nb
+  const distUnderC = dist(bUnderC, docC.trees[0].nodes.nc)
+  check(bUnderC.parent === 'nc', '换父节点同步过去了')
+  check(distUnderC < 200,
+    '★换父节点后，位置改到新父节点附近（挂 a 时 ' + distUnderA + 'px，挂 c 后 ' + distUnderC + 'px）')
+
+  // 场景 D：只改文字、不动父节点 → 位置必须保持不动
+  const docD = mkDoc()
+  const mirD = docD.trees[1]
+  mirD.nodes.nk = { id: 'nk', parent: 'pnode', children: [], text: '原文字', done: false, collapsed: false, links: [], x: 798, y: 450, createdAt: 2 }
+  mirD.nodes.pnode.children = ['nk']
+  syncMirrors(docD, 'MIR')
+  const placedD = docD.trees[0].nodes.nk
+  const posBefore = { x: placedD.x, y: placedD.y }
+  mirD.nodes.nk.text = '改了文字'
+  syncMirrors(docD, 'MIR')
+  const posAfter = docD.trees[0].nodes.nk
+  check(posAfter.text === '改了文字', '文字同步成功')
+  check(posAfter.x === posBefore.x && posAfter.y === posBefore.y,
+    '★只改文字时位置不动（不能每次编辑都让节点乱跳）')
+}
+
 console.log('bounds', b)
 console.log('')
 console.log(fail === 0 ? 'ALL CHECKS PASSED' : fail + ' CHECK(S) FAILED')

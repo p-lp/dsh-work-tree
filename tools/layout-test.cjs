@@ -69,6 +69,7 @@ const code = [
   sliceFunction('findTreeParentForNode'),
   sliceFunction('copyNodeContent'),
   sliceFunction('isOrphanNode'),
+  sliceFunction('repairRoots'),
   sliceFunction('rectsOverlap'),
   sliceFunction('overlapArea'),
   sliceFunction('nodeRects'),
@@ -86,7 +87,7 @@ const code = [
     textWidth, collectSubtree, countDescendants, isDone,
     treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
     pourSubtreeInto, copyNodeContent, rebuildMirrors,
-    treeDepth, findTreeParentForNode, isOrphanNode, findFreeSpot, rectsOverlap, overlapArea,
+    treeDepth, findTreeParentForNode, isOrphanNode, repairRoots, findFreeSpot, rectsOverlap, overlapArea,
     nodeRects, MAX_TREE_DEPTH, PLACE_PAD,
     NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS, FONT }`,
 ].join('\n')
@@ -98,7 +99,7 @@ const {
   tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
   textWidth, collectSubtree, countDescendants, isDone,
   treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
-  treeDepth, findTreeParentForNode, isOrphanNode, findFreeSpot, rectsOverlap, overlapArea,
+  treeDepth, findTreeParentForNode, isOrphanNode, repairRoots, findFreeSpot, rectsOverlap, overlapArea,
   MAX_TREE_DEPTH, PLACE_PAD,
   rebuildMirrors,
   NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS,
@@ -594,6 +595,32 @@ console.log('\n=== 27. 孤节点的同步规则（需求 2） ===')
     check(dist < 400, '同步到主树的孤节点摆在镜像根附近（距离 ' + Math.round(dist) + 'px）')
     check(n.parent === null, '同步过来的孤节点仍然没有父节点')
   }
+}
+
+// ---------------------------------------------------------------- 28. roots 数据修补
+console.log('\n=== 28. 老的 roots 不一致自动修补 ===')
+{
+  // 真实用户数据里出现过：parent=null 但没进 roots 的节点。
+  // 这种节点既不是根也不是孤节点，同步时会漏掉。
+  const tree = {
+    id: 'T',
+    roots: ['a'],
+    nodes: {
+      a: { id: 'a', parent: null, children: [], text: '正常根', done: false, createdAt: 1 },
+      b: { id: 'b', parent: null, children: [], text: '漏掉的根', done: false, createdAt: 1 },
+      c: { id: 'c', parent: 'ghost', children: [], text: '父不在了', done: false, createdAt: 1 },
+    },
+  }
+  tree.roots.push('deleted-id') // 残留的已删除 id
+  check(isOrphanNode(tree, tree.nodes.b) === true, 'parent=null 且无子就算孤节点（不看是否在 roots 里）')
+  const fixed = repairRoots(tree)
+  check(fixed === true, 'repairRoots 报告有修补')
+  check(tree.roots.indexOf('a') !== -1, '正常根保留')
+  check(tree.roots.indexOf('b') !== -1, '漏掉的根被补进 roots')
+  check(tree.roots.indexOf('c') !== -1, '父节点不存在的节点被当成根')
+  check(tree.nodes.c.parent === null, '父节点不存在的节点 parent 被清空')
+  check(tree.roots.indexOf('deleted-id') === -1, '残留的已删除 id 被清理')
+  check(repairRoots(tree) === false, '再跑一次报告无改动（幂等）')
 }
 
 console.log('bounds', b)

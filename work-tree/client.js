@@ -291,15 +291,50 @@ window.__ModuleLoader__.load({
       // collapsed 刻意不拷 —— 折叠是「看」的状态，不是内容
     }
 
-    /** 节点是否「孤节点」：没父也没子，等于没连接任何东西。 */
+    /**
+     * 节点是否「孤节点」：没父也没子，等于没连接任何东西。
+     *
+     * ★ 不要额外要求「必须在 roots 里」：
+     *   老版本留下的数据里存在 parent=null 但没进 roots 的节点，
+     *   那种节点事实上就是孤的，也应该显示成红色。
+     */
     function isOrphanNode(tree, node) {
       if (!node) return false
       if (node.parent) return false
-      const parent = null
-      void parent
       if (Array.isArray(node.children) && node.children.length) return false
-      // 还要确认它确实在 roots 里（正常根节点），否则就是异常数据
-      return Array.isArray(tree.roots) && tree.roots.indexOf(node.id) !== -1
+      return true
+    }
+
+    /**
+     * 修补数据：把 parent=null 但没进 roots 的节点补进 roots。
+     * 这是老版本（右键新建空白节点功能还没有时）留下的不一致。
+     * 返回是否改动过。
+     */
+    function repairRoots(tree) {
+      if (!tree || !tree.nodes) return false
+      if (!Array.isArray(tree.roots)) tree.roots = []
+      let fixed = false
+      for (const node of Object.values(tree.nodes)) {
+        if (node.parent) {
+          const p = tree.nodes[node.parent]
+          if (!p) {
+            // 父节点不存在（被删了但没清干净）—— 当根处理
+            node.parent = null
+            if (tree.roots.indexOf(node.id) === -1) tree.roots.push(node.id)
+            fixed = true
+          }
+          continue
+        }
+        if (tree.roots.indexOf(node.id) === -1) {
+          tree.roots.push(node.id)
+          fixed = true
+        }
+      }
+      // roots 里可能残留已删除的 id
+      const before = tree.roots.length
+      tree.roots = tree.roots.filter((id) => Boolean(tree.nodes[id]))
+      if (tree.roots.length !== before) fixed = true
+      return fixed
     }
 
     // ------------------------------------------------------------ 摆放算法
@@ -1461,6 +1496,9 @@ window.__ModuleLoader__.load({
           let migrated = false
           if (incoming && Array.isArray(incoming.trees)) {
             for (const t of incoming.trees) migrated = ensurePositions(t) || migrated
+            // 修补老的 roots 不一致（parent=null 却没进 roots），
+            // 否则那些节点既不是根也不是孤节点，同步时会漏掉。
+            for (const t of incoming.trees) migrated = repairRoots(t) || migrated
             migrated = rebuildMirrors(incoming) || migrated
           }
           STORE.rev = payload.rev || 0

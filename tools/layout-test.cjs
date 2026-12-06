@@ -72,10 +72,11 @@ const code = [
   sliceFunction('syncMirrors'),
   sliceFunction('exportSubtree'),
   sliceFunction('pasteIntoTree'),
+  sliceFunction('rebuildMirrors'),
   `module.exports = { tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
     textWidth, collectSubtree, countDescendants, isDone,
     treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
-    pourSubtreeInto, copyNodeContent,
+    pourSubtreeInto, copyNodeContent, rebuildMirrors,
     NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS, FONT }`,
 ].join('\n')
 
@@ -86,6 +87,7 @@ const {
   tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
   textWidth, collectSubtree, countDescendants, isDone,
   treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
+  rebuildMirrors,
   NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS,
 } = M
 
@@ -388,6 +390,75 @@ const destTree2 = mkTree('DST2', [
 pasteIntoTree(destTree2, bundle, null)
 check(destTree2.nodes.NEW1.parent === null, '粘到顶层时 parent 为 null')
 check(destTree2.roots.indexOf('NEW1') !== -1, '粘到顶层时进了 roots')
+
+// ---- 22. 老数据自动重建镜像（rebuildMirrors）----
+// 场景：第 2 版「另存为」是纯拷贝，节点 id 相同但两边独立。
+// 用户升级后应该自动补上 mirror，否则「同步」功能等于没做。
+
+// 22a. 完全相等 → 应该重建
+const mkOld = () => ({
+  trees: [
+    mkTree('MAIN', [
+      { id: 'R1', parent: null, children: ['R2'], text: '主根', done: false, createdAt: 1 },
+      { id: 'R2', parent: 'R1', children: ['R3'], text: '子', done: false, createdAt: 2 },
+      { id: 'R3', parent: 'R2', children: [], text: '孙', done: false, createdAt: 3 },
+      { id: 'OTHER', parent: null, children: [], text: '无关', done: false, createdAt: 4 },
+    ]),
+    // 老的分出去树：拷贝了 R1 那一支，没有 mirror
+    mkTree('OLD', [
+      { id: 'R2', parent: 'R1', children: ['R3'], text: '子', done: false, createdAt: 2 },
+      { id: 'R3', parent: 'R2', children: [], text: '孙', done: false, createdAt: 3 },
+      { id: 'R1', parent: null, children: ['R2'], text: '主根', done: false, createdAt: 1 },
+    ]),
+  ],
+})
+const d22 = mkOld()
+check(rebuildMirrors(d22) === true, '老数据应被重建出镜像')
+check(!!d22.trees[1].mirror, '老的拷贝树获得了 mirror 字段')
+check(d22.trees[1].mirror && d22.trees[1].mirror.treeId === 'MAIN', 'mirror 指向主树')
+check(d22.trees[1].mirror && d22.trees[1].mirror.nodeId === 'R1', 'mirror 的 nodeId 是子树的根')
+check(d22.trees[1].parentTreeId === 'MAIN', '同时挂到了主树的分级下面')
+// 幂等
+check(rebuildMirrors(d22) === false, '重建是幂等的，第二次不动')
+
+// 22b. 原本就无关的树不该被乱连
+const d22b = {
+  trees: [
+    mkTree('A', [{ id: 'a1', parent: null, children: [], text: 'a', done: false, createdAt: 1 }]),
+    mkTree('B', [{ id: 'b1', parent: null, children: [], text: 'b', done: false, createdAt: 1 }]),
+  ],
+}
+check(rebuildMirrors(d22b) === false, '不相干的树不应被关联')
+check(!d22b.trees[1].mirror, '不相干的树 mirror 仍为空')
+
+// 22c. 源树后来长大了（用户在原树里又加了节点）→ 仍应重建，且同步能补齐
+const d22c = mkOld()
+d22c.trees[0].nodes.R4 = { id: 'R4', parent: 'R3', children: [], text: '后来加的', done: false, x: 0, y: 0, links: [], createdAt: 5 }
+d22c.trees[0].nodes.R3.children.push('R4')
+check(rebuildMirrors(d22c) === true, '源树变大后仍应能识别出同源关系')
+// 同步后，镜像树应该补上 R4
+syncMirrors(d22c, 'MAIN')
+check(!!d22c.trees[1].nodes.R4, '同步把源树新增的节点补进了镜像树')
+check(d22c.trees[1].nodes.R4.text === '后来加的', '补进来的节点内容正确')
+check(d22c.trees[1].nodes.R3.children.indexOf('R4') !== -1, '父子关系也补上了')
+
+// 22d. 已经有 mirror 的树不应被覆盖
+const d22d = mkOld()
+d22d.trees[1].mirror = { treeId: 'MAIN', nodeId: 'R2' }
+const before = JSON.stringify(d22d.trees[1].mirror)
+rebuildMirrors(d22d)
+check(JSON.stringify(d22d.trees[1].mirror) === before, '已有 mirror 的树不会被改写')
+
+// 22e. 多根树 / 空树不参与
+const d22e = {
+  trees: [
+    mkTree('M', [{ id: 'm1', parent: null, children: [], text: 'm', done: false, createdAt: 1 }]),
+    mkTree('E', []),
+  ],
+}
+d22e.trees[1].roots = []
+check(rebuildMirrors(d22e) === false, '空树不应被关联')
+
 
 
 console.log('bounds', b)

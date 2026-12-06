@@ -488,6 +488,68 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 自动重建镜像关系。
+     *
+     * 背景：第 2 版的「另存为新工作树」是纯拷贝，节点 id 全部保留但两边独立。
+     * 第 3 版要两边同步，可那些早就分出去的树没有 mirror 字段 ——
+     * 用户会发现「我分出去的树根本不同步」，等于需求没做。
+     *
+     * 判定规则（宁可错过也不要错配）：
+     *   1. 只处理没有 mirror、非空、单根、根是真空根的树
+     *   2. 在别的树里找同 id 的节点，它的子树必须**包含**本树的全部节点
+     *      （不要求相等：用户可能在原树里后来又加了新节点）
+     *   3. 本树的节点数 / 对方子树节点数 >= 0.5，避免一个 1 节点树
+     *      误配到大树的某个深层节点上
+     *   4. 多个候选时选「最贴近」的（对方子树最小的那个）
+     *
+     * 节点 id 是随机串，两棵不相干的树撞上同一个根 id 且子树覆盖的概率
+     * 可以忽略，所以这个启发式是安全的。
+     */
+    function rebuildMirrors(doc) {
+      if (!doc || !Array.isArray(doc.trees) || doc.trees.length < 2) return false
+      let changed = false
+      const claimed = new Set() // 已被认领的「源树/根节点」
+      // 小树先处理，避免大子树抢走本该给别的小树的匹配
+      const order = doc.trees.slice().sort(
+        (a, b) => Object.keys(a.nodes).length - Object.keys(b.nodes).length,
+      )
+      for (const tree of order) {
+        if (tree.mirror) continue
+        const ids = Object.keys(tree.nodes)
+        if (!ids.length) continue
+        if (tree.roots.length !== 1) continue
+        const rootId = tree.roots[0]
+        if (!tree.nodes[rootId]) continue
+        if (tree.nodes[rootId].parent) continue
+        const idSet = new Set(ids)
+
+        let best = null
+        for (const other of doc.trees) {
+          if (other.id === tree.id) continue
+          if (!other.nodes[rootId]) continue
+          const key = other.id + '/' + rootId
+          if (claimed.has(key)) continue
+          const sub = collectSubtree(other, rootId, [])
+          // 对方的子树必须包含本树所有节点
+          if (sub.length < ids.length) continue
+          if (!sub.every((id) => idSet.has(id) || other.nodes[id])) continue
+          const covers = ids.every((id) => sub.indexOf(id) !== -1)
+          if (!covers) continue
+          // 规模要相近，避免把小树挂到大树的深层节点上
+          if (ids.length / sub.length < 0.5) continue
+          if (!best || sub.length < best.size) best = { tree: other, size: sub.length, key }
+        }
+        if (!best) continue
+
+        tree.mirror = { treeId: best.tree.id, nodeId: rootId }
+        if (!tree.parentTreeId) tree.parentTreeId = best.tree.id
+        claimed.add(best.key)
+        changed = true
+      }
+      return changed
+    }
+
+    /**
      * 被折叠起来的节点 id 集合：只要有任何一个祖先 collapsed，它就不该画出来。
      * 传 visibleOnly=true 时不返回隐藏节点，用于铺满画面和统计。
      */
@@ -1010,11 +1072,12 @@ window.__ModuleLoader__.load({
           const payload = await res.json()
           revRef.current = payload.rev || 0
 
-          // 老数据没有坐标：补一次初始摆放
+          // 老数据迁移：补坐标；把「纯拷贝分出去的老树」重建成镜像
           const incoming = payload.doc
           let migrated = false
           if (incoming && Array.isArray(incoming.trees)) {
             for (const t of incoming.trees) migrated = ensurePositions(t) || migrated
+            migrated = rebuildMirrors(incoming) || migrated
           }
 
           docRef.current = incoming

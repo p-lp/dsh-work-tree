@@ -221,6 +221,11 @@ mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
 | **从主树分离** | `detachSubtree(id)` | parent 置 null + 加进 roots；**不删任何节点** |
 | **断开单条连线** | `cutEdge(parentId, childId)` | 只断这一条边，子节点变根 |
 | **改父节点** | `reparent(nodeId, newParentId)` | 先摘旧父，再挂新父；**拒绝成环** |
+| **新建孤节点** | `createOrphanNode(wx, wy)` | 画布右键触发；无父无子，显示红色 |
+| **孤节点判定** | `isOrphanNode(tree, node)` | 无父 && 无子 && 在 roots 里 |
+| **就近摆放** | `findFreeSpot(tree, newNode, parentNode, excludeIds)` | 见 §3.4.2 |
+| **新建树的父级** | `findTreeParentForNode(doc, treeId, nodeId)` | 见 §3.4.3 |
+| **层级深度** | `treeDepth(doc, treeId)` / `MAX_TREE_DEPTH = 8` | 超限拒绝并提示 |
 | **整树合并** | `mergeTreeInto(treeId)` | 复制源树全部节点进当前树（换新 id），源树归入分级 |
 | **跨树复制/粘贴** | `copySubtree` / `pasteSubtree` | 内存剪贴板；粘贴时全部换新 id |
 | **工作树分级** | `flattenTrees` / `descendantTreeIds` | 下拉框缩进显示，防成环 |
@@ -243,6 +248,48 @@ mirrorTree.mirror = { treeId: 源树, nodeId: 源里的根节点 }
 Esc 取消。`reparent()` 内部用 `collectSubtree` 检查是否挂到自己的子孙下，是则拒绝。
 
 状态：`linking = { nodeId }` 或 `null`；`.wt-root.wt-linking` 控制视觉提示。
+
+### 3.4.2 ★ 同步新增节点的就近摆放（`findFreeSpot`）
+
+用户的原话：
+> 同步之后它的位置应该放在离这个新节点父节点位置较近的地方，而不是大长线，
+> 我得缩小看半天才找到新节点在哪。优先考虑不遮挡其他节点的位置再考虑距离。
+> 如果没位置放下，那么需要考虑一种算法，最小微调其他节点以放下这个新节点。
+
+三阶段算法（思路参考 React Flow / Graphviz 的增量布局）：
+
+1. **11 个候选位**：以父节点为中心，正下方优先，然后左下/右下/左/右/更下/上/远处
+2. **6 圈环形扩散**：候选都撞了就以椭圆向外一圈圈找（每圈 `8+ring*4` 个采样点）
+3. **最小位移推开**：实在放不下，选重叠面积最小的位置，然后把挡路的节点沿
+   「需要位移最小的那个轴」推开刚好够分开的距离（不整体重排，只微调）
+
+碰撞检测用矩形相交 + `PLACE_PAD = 14` 间隙。
+**已有坐标的老节点绝不动**（`pourSubtreeInto` 里只有 `_newPos` 的节点才会被摆）。
+
+### 3.4.3 ★ 新建子树该挂到哪棵树下（`findTreeParentForNode`）
+
+用户的原话：
+> 即使我从测试树里选择「阿斯加德哈萨克」节点创建为新的工作树，
+> 它在所有工作树目录里应该是安师大的子目录而不是测试树的子目录。
+
+容易写错的地方：**不能用"祖先链含自己"**。
+给「自己」建树时它自己还不算"已归属别处"，应该挂当前树。
+只有给「**已经被分出去的那块内容里的节点**」建树时，才挂到那块内容所属的树。
+
+```
+在 r1(测试树) 里：
+  q1 → q2(安师大的) → q5(阿斯加德哈萨克)
+  已有镜像树 mk，mirror = { treeId: r1, nodeId: q2 }
+```
+
+| 从哪棵树选哪个节点 | 期望父级 | 为什么 |
+|---|---|---|
+| r1 选 q1 | r1 | 根节点，祖先链为空 |
+| r1 选 **q2** | r1 | q2 是那个镜像的根，它本身还没"归属别处" |
+| r1 选 **q5** | **mk** | q5 的严格祖先含 q2，而 q2 已经分出去了 |
+| mk 选 q5 | mk | 当前树自己就是归属地 |
+
+多个候选时选 `treeDepth` 最大的（最具体、最贴近的那棵）。
 
 ### 3.5 节点尺寸与换行（重要）
 
@@ -380,10 +427,33 @@ if (event.key === 'Escape') { if (expanded) setExpanded(false) }
 ```
 Esc 的作用不依赖「有没有选中节点」，必须提到所有 `sel` 相关分支**之前**。
 
-### 4.15 ★ 全屏的 z-index 别开太大
-`z-index:9999` 会把宿主的顶部栏、左侧栏全盖住，用户「回不去对话界面」。
-降到 `600` 只盖主内容区，即使想不起 Esc 也能点侧栏切走。
-另外一定要给**写着字的**「退出全屏」按钮，光一个 ⤡ 图标用户找不到。
+### 4.16 ★ 菜单点击的 `id` 不要从闭包里的 `menu` 读
+```js
+// 错误：切树 / 重开菜单后 effect 还没重跑，menu 可能还是上一个（projects 下拉），
+//       menu.id 是 undefined →「另存为」「删除」静默失效
+const id = menu.id
+runMenuActionRef.current(act, id)
+```
+修复：id 从**菜单项自己的 `data-id`** 上读（`menuRow` 统一挂 `data-id`），
+闭包值只作为兜底，并加空值报错提示。
+
+### 4.17 ★ 测试的 `mount()` 必须先 unmount 再清空
+```js
+// 错误：React 内部 DOM 引用错位，之后一堆 NotFoundError: removeChild
+host.innerHTML = ''
+```
+```js
+// 正确
+if (window.__root__) window.__root__.unmount()
+host.innerHTML = ''
+```
+测试里模拟「第二个对话」挂了额外 root 之后，**用完必须卸载并移除容器**，
+否则它会一直订阅全局 store，后面重建主面板时两边抢 DOM。
+
+### 4.18 ★ 全屏功能已删除（别再往回加）
+DSH 右侧栏自带「全屏 / 收起侧边栏」两个按钮（面板右上角）。
+我们自己的 `⛶` 是重复的，且曾因 `z-index:9999` 盖住宿主导致用户回不去。
+第 5 轮已整体删除（按钮、`STORE.expanded`、`.wt-full`、Esc 分支、退出按钮）。
 
 ---
 
@@ -468,7 +538,7 @@ node tools/layout-test.cjs
 ```powershell
 node tools/harness/test.cjs
 ```
-用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **139 项断言，25 组**：
+用真实 Chrome 加载 `client.js`，在假 ctx（含 `sessions`/`uiWorkspace`/`workspaces`）+ 内存 fetch 上跑 **158 项断言，30 组**：
 
 1. 单击切完成 / 再点取消
 2. 无勾选圈 / 无顶部垃圾桶
@@ -495,6 +565,18 @@ node tools/harness/test.cjs
 23. **节点上方 ^ 改父节点**（连线模式视觉提示、挂好自动退出）
 24. **拒绝成环**（根节点不能挂到自己的子节点下）
 25. **两个面板实例同页共存**：显示同一份数据、改一个另一个立刻同步、409 次数为 0
+26. **全屏功能已删除**（按钮 / 退出按钮 / 提示条都不存在）
+27. **右键背景新建孤节点**：节点 +1、无父无子、红边框、连上后不再红
+28. **下拉小三角可折叠**（折叠隐藏子行、不误触发切树、再点恢复）
+29. **新建子树的父级归属**（在主树选「小甲」建树 → 挂到「甲」那棵树下面）
+30. **同步只传内容与层级**（折叠不同步、坐标不同步、新节点落在父节点附近）
+
+`node tools/layout-test.cjs` 是纯 Node 单测（不需要浏览器），覆盖
+`tidyPositions` / 镜像同步 / 就近摆放 / 孤节点规则 / 父级归属等纯函数。
+
+**注意**：`layout-test.cjs` 用 `sliceFunction()` 从 `client.js` 里切出函数源码拼接执行，
+**新增模块级函数或常量时必须同步加到切片清单和 `module.exports`**，否则会
+`ReferenceError: xxx is not defined`。当前清单在文件顶部（`MAX_TREE_DEPTH`/`PLACE_PAD` 也要加）。
 
 **测试台数据结构**（`tools/harness/index.html`）：
 - `t1 测试项目`：n1 → n2, n3（主测试树）

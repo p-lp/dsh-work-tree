@@ -65,7 +65,14 @@ const code = [
   sliceFunction('treeIndex'),
   sliceFunction('flattenTrees'),
   sliceFunction('descendantTreeIds'),
+  sliceFunction('treeDepth'),
+  sliceFunction('findTreeParentForNode'),
   sliceFunction('copyNodeContent'),
+  sliceFunction('isOrphanNode'),
+  sliceFunction('rectsOverlap'),
+  sliceFunction('overlapArea'),
+  sliceFunction('nodeRects'),
+  sliceFunction('findFreeSpot'),
   sliceFunction('placeNewNodes'),
   sliceFunction('unlinkFromParent'),
   sliceFunction('pourSubtreeInto'),
@@ -73,10 +80,14 @@ const code = [
   sliceFunction('exportSubtree'),
   sliceFunction('pasteIntoTree'),
   sliceFunction('rebuildMirrors'),
+  'const MAX_TREE_DEPTH = 8',
+  'const PLACE_PAD = 14',
   `module.exports = { tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
     textWidth, collectSubtree, countDescendants, isDone,
     treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
     pourSubtreeInto, copyNodeContent, rebuildMirrors,
+    treeDepth, findTreeParentForNode, isOrphanNode, findFreeSpot, rectsOverlap, overlapArea,
+    nodeRects, MAX_TREE_DEPTH, PLACE_PAD,
     NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS, FONT }`,
 ].join('\n')
 
@@ -87,6 +98,8 @@ const {
   tidyPositions, ensurePositions, boundsOf, hiddenSet, nodeSize, nodeWidth,
   textWidth, collectSubtree, countDescendants, isDone,
   treeIndex, flattenTrees, descendantTreeIds, syncMirrors, exportSubtree, pasteIntoTree,
+  treeDepth, findTreeParentForNode, isOrphanNode, findFreeSpot, rectsOverlap, overlapArea,
+  MAX_TREE_DEPTH, PLACE_PAD,
   rebuildMirrors,
   NODE_H, MIN_W, MAX_W, LINE_H, MAX_ROWS,
 } = M
@@ -459,7 +472,129 @@ const d22e = {
 d22e.trees[1].roots = []
 check(rebuildMirrors(d22e) === false, '空树不应被关联')
 
+// ---------------------------------------------------------------- 25. 就近摆放
+console.log('\n=== 25. 同步新增节点的就近摆放（需求 6） ===')
+{
+  // 父节点周围空着 → 新节点应该紧贴父节点下方
+  const tree = {
+    id: 'T', roots: ['P'], nodes: {
+      P: { id: 'P', parent: null, children: [], text: '父', x: 400, y: 300, collapsed: false },
+    },
+  }
+  const fresh = { id: 'N', parent: 'P', children: [], text: '新的', x: undefined, y: undefined }
+  const spot = findFreeSpot(tree, fresh, tree.nodes.P, null)
+  const dist = Math.hypot(spot.x - 400, spot.y - 300)
+  check(dist < 400, '父节点周围空着时，新节点放在附近（距离 ' + Math.round(dist) + 'px）')
+  check(spot.y > 300, '优先放在父节点下方（y ' + Math.round(spot.y) + ' > 300）')
 
+  // 父节点下方已被占满 → 应该换个位置，不要和已有节点重叠
+  const busy = {
+    id: 'T', roots: ['P'], nodes: {
+      P: { id: 'P', parent: null, children: [], text: '父', x: 400, y: 300, collapsed: false },
+    },
+  }
+  for (let i = 0; i < 8; i += 1) {
+    busy.nodes['B' + i] = {
+      id: 'B' + i, parent: 'P', children: [], text: '占位' + i,
+      x: 400 + (i % 3 - 1) * 160, y: 380 + Math.floor(i / 3) * 60, collapsed: false,
+    }
+  }
+  const spot2 = findFreeSpot(busy, { id: 'N2', parent: 'P', children: [], text: '新的' }, busy.nodes.P, null)
+  const probe = { x: spot2.x, y: spot2.y, w: 120, h: 32 }
+  let overlap = 0
+  for (const n of Object.values(busy.nodes)) {
+    const s = nodeSize(n)
+    if (rectsOverlap(probe, { x: n.x, y: n.y, w: s.w, h: s.h }, 0)) overlap += 1
+  }
+  check(overlap === 0, '周围被占满时也能找到不重叠的位置（重叠 ' + overlap + ' 个）')
+  const dist2 = Math.hypot(spot2.x - 400, spot2.y - 300)
+  check(dist2 < 900, '而且不会甩出去太远（距离 ' + Math.round(dist2) + 'px）')
+}
+
+// ---------------------------------------------------------------- 26. 折叠与坐标不同步
+console.log('\n=== 26. 同步不传折叠状态和坐标（需求 6） ===')
+{
+  const doc = {
+    trees: [
+      {
+        id: 'A',
+        roots: ['a1'],
+        parentTreeId: null,
+        mirror: null,
+        nodes: {
+          a1: { id: 'a1', parent: null, children: ['a2'], text: 'A根', done: false, collapsed: true, links: [], x: 100, y: 100, createdAt: 1 },
+          a2: { id: 'a2', parent: 'a1', children: [], text: 'A子', done: false, collapsed: false, links: [], x: 100, y: 200, createdAt: 1 },
+        },
+      },
+      {
+        id: 'B',
+        roots: ['a1'],
+        parentTreeId: 'A',
+        mirror: { treeId: 'A', nodeId: 'a1' },
+        nodes: {
+          a1: { id: 'a1', parent: null, children: ['a2'], text: 'A根', done: false, collapsed: false, links: [], x: 900, y: 900, createdAt: 1 },
+          a2: { id: 'a2', parent: 'a1', children: [], text: 'A子', done: false, collapsed: false, links: [], x: 900, y: 1000, createdAt: 1 },
+        },
+      },
+    ],
+  }
+  // 在 B（镜像）里把 a1 折叠，并挪动坐标
+  doc.trees[1].nodes.a1.collapsed = true
+  doc.trees[1].nodes.a1.x = 555
+  syncMirrors(doc, 'B')
+  check(doc.trees[1].nodes.a1.collapsed === true, '镜像树自己的折叠状态保留')
+  check(doc.trees[0].nodes.a1.collapsed === true, '主树的折叠状态不受影响（各自独立）')
+  check(doc.trees[0].nodes.a1.x === 100, '★坐标不同步：主树 a1.x 仍是 100（实得 ' + doc.trees[0].nodes.a1.x + '）')
+  check(doc.trees[1].nodes.a1.x === 555, '镜像树自己的坐标保留（实得 ' + doc.trees[1].nodes.a1.x + '）')
+}
+
+// ---------------------------------------------------------------- 27. 孤节点同步规则
+console.log('\n=== 27. 孤节点的同步规则（需求 2） ===')
+{
+  // 主树里的孤节点：不该同步到子树
+  const doc = {
+    trees: [
+      {
+        id: 'MAIN', roots: ['g1', 'orphan1'], parentTreeId: null, mirror: null,
+        nodes: {
+          g1: { id: 'g1', parent: null, children: ['g2'], text: '根', done: false, collapsed: false, links: [], x: 100, y: 100, createdAt: 1 },
+          g2: { id: 'g2', parent: 'g1', children: [], text: '子', done: false, collapsed: false, links: [], x: 100, y: 200, createdAt: 1 },
+          orphan1: { id: 'orphan1', parent: null, children: [], text: '主树的孤节点', done: false, collapsed: false, links: [], x: 500, y: 500, createdAt: 1 },
+        },
+      },
+      {
+        id: 'SUB', roots: ['g2'], parentTreeId: 'MAIN',
+        mirror: { treeId: 'MAIN', nodeId: 'g2' },
+        nodes: {
+          g2: { id: 'g2', parent: null, children: [], text: '子', done: false, collapsed: false, links: [], x: 60, y: 60, createdAt: 1 },
+        },
+      },
+    ],
+  }
+  check(isOrphanNode(doc.trees[0], doc.trees[0].nodes.orphan1) === true, '主树的孤节点被识别为孤节点')
+  check(isOrphanNode(doc.trees[0], doc.trees[0].nodes.g1) === false, '有子节点的根不算孤节点')
+
+  syncMirrors(doc, 'MAIN')
+  check(!doc.trees[1].nodes.orphan1, '★主树里的孤节点没有同步到子树（符合要求）')
+
+  // 子树里的孤节点：应该同步到主树，摆在镜像根附近
+  const orphan = {
+    id: 'orphan2', parent: null, children: [], text: '子树的孤节点',
+    done: false, collapsed: false, links: [], x: 700, y: 700, createdAt: 2,
+  }
+  doc.trees[1].nodes.orphan2 = orphan
+  doc.trees[1].roots.push('orphan2')
+  check(isOrphanNode(doc.trees[1], orphan) === true, '子树的孤节点被识别')
+  syncMirrors(doc, 'SUB')
+  check(!!doc.trees[0].nodes.orphan2, '★子树里的孤节点同步到了主树（符合要求）')
+  if (doc.trees[0].nodes.orphan2) {
+    const n = doc.trees[0].nodes.orphan2
+    const root = doc.trees[0].nodes.g2 // 镜像根在主树里对应的节点
+    const dist = Math.hypot(n.x - root.x, n.y - root.y)
+    check(dist < 400, '同步到主树的孤节点摆在镜像根附近（距离 ' + Math.round(dist) + 'px）')
+    check(n.parent === null, '同步过来的孤节点仍然没有父节点')
+  }
+}
 
 console.log('bounds', b)
 console.log('')

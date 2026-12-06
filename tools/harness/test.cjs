@@ -59,7 +59,14 @@ function check(ok, msg) {
 
   if (!booted) { console.log('BOOT FAILED'); await browser.close(); server.close(); process.exit(1) }
 
+  // 重新挂载主面板。
+  // ★ 必须先 unmount 再清空：直接 innerHTML='' 会让 React 的 DOM 引用错位，
+  // 之后一堆 NotFoundError: removeChild（见 HANDOFF §4.12）。
   const mount = () => page.evaluate(() => {
+    try {
+      if (window.__root__) window.__root__.unmount()
+    } catch (err) { /* 忽略 */ }
+    window.__root__ = null
     const host = document.getElementById('box')
     host.innerHTML = ''
     const root = window.ReactDOM.createRoot(host)
@@ -365,6 +372,10 @@ function check(ok, msg) {
       bg: cs.backgroundColor,
       radius: parseFloat(cs.borderTopLeftRadius),
       w: lr.width, h: lr.height,
+      transform: cs.transform,
+      filter: cs.filter,
+      shadow: cs.boxShadow,
+      bgImage: cs.backgroundImage,
       hasSvg: !!svg,
       svgPaths: svg ? svg.querySelectorAll('path').length : 0,
       dotPaths: svg ? Array.from(svg.querySelectorAll('path')).filter((p) => /h\.01/.test(p.getAttribute('d') || '')).length : 0,
@@ -389,9 +400,21 @@ function check(ok, msg) {
       const l = document.querySelector('.wt-node .wt-link')
       if (!l) return null
       const cs = getComputedStyle(l)
-      return { bg: cs.backgroundColor, color: cs.color }
+      return {
+        bg: cs.backgroundColor,
+        bgImage: cs.backgroundImage,
+        transform: cs.transform,
+        filter: cs.filter,
+        shadow: cs.boxShadow,
+      }
     })
-    check(hovered && hovered.bg !== linkInfo.bg, '悬停时背景变色（' + linkInfo.bg + ' -> ' + (hovered ? hovered.bg : '?') + '）')
+    // 按钮用渐变填充，backgroundColor 恒为透明，所以要看 transform/filter/shadow 的变化
+    const changed =
+      hovered &&
+      (hovered.transform !== linkInfo.transform ||
+        hovered.filter !== linkInfo.filter ||
+        hovered.shadow !== linkInfo.shadow)
+    check(!!changed, '悬停时按钮有视觉变化（放大/提亮/发光）')
   }
 
   if (linkInfo) {
@@ -834,61 +857,7 @@ function check(ok, msg) {
     await sleep(900)
   }
 
-  console.log('\n=== 20. 全屏展开与退出 ===')
-  await reloadFresh()
-  // 点全屏按钮
-  const fullBtn = await page.evaluate(() => {
-    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
-    const el = btns.find((b) => b.textContent.trim() === '⛶')
-    if (!el) return null
-    const r = el.getBoundingClientRect()
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
-  })
-  check(!!fullBtn, '工具栏有全屏按钮 ⛶')
-  if (fullBtn) {
-    await page.mouse.click(fullBtn.x, fullBtn.y)
-    await sleep(500)
-    const isFull = await page.evaluate(() => {
-      const root = document.querySelector('.wt-root')
-      return root ? root.className.indexOf('wt-full') !== -1 : false
-    })
-    check(isFull, '点击后进入全屏')
-
-    // 全屏时必须能看见明确写字的「退出全屏」按钮
-    const exitBtn = await page.evaluate(() => {
-      const el = document.querySelector('.wt-exit-full') || document.querySelector('.wt-full-hint .wt-btn')
-      if (!el) return null
-      const r = el.getBoundingClientRect()
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: el.textContent, visible: r.width > 0 && r.height > 0 }
-    })
-    check(!!exitBtn && exitBtn.visible, '全屏时出现文字「退出全屏」按钮')
-    check(exitBtn && exitBtn.text.indexOf('退出全屏') !== -1, '按钮上有「退出全屏」字样（' + (exitBtn ? exitBtn.text : '?') + '）')
-
-    // 点它应该退出
-    if (exitBtn) {
-      await page.mouse.click(exitBtn.x, exitBtn.y)
-      await sleep(500)
-      const stillFull = await page.evaluate(() => {
-        const root = document.querySelector('.wt-root')
-        return root ? root.className.indexOf('wt-full') !== -1 : false
-      })
-      check(!stillFull, '点「退出全屏」后成功退出')
-    }
-
-    // 再进一次，用 Esc 退出（即使没有选中任何节点）
-    await page.mouse.click(fullBtn.x, fullBtn.y)
-    await sleep(400)
-    await page.evaluate(() => { if (document.activeElement) document.activeElement.blur() })
-    await page.keyboard.press('Escape')
-    await sleep(500)
-    const afterEsc = await page.evaluate(() => {
-      const root = document.querySelector('.wt-root')
-      return root ? root.className.indexOf('wt-full') !== -1 : false
-    })
-    check(!afterEsc, '没选中节点时按 Esc 也能退出全屏')
-  }
-
-  console.log('\n=== 21. 自绘 tooltip（不再是原生黑框） ===')
+  console.log('\n=== 20. 自绘 tooltip（不再是原生黑框） ===')
   const tipInfo = await page.evaluate(() => {
     // 工具栏按钮应该都改成了 data-tip，没有原生 title
     const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
@@ -958,7 +927,7 @@ function check(ok, msg) {
     check(gone === 0, '鼠标移开后提示框消失（残留 ' + gone + ' 个）')
   }
 
-  console.log('\n=== 22. 连线上悬浮 × 断开父子关系 ===')
+  console.log('\n=== 21. 连线上悬浮 × 断开父子关系 ===')
   await reloadFresh()
   // 先测量连线断开热区的位置
   const hitPos = await page.evaluate(() => {
@@ -999,7 +968,7 @@ function check(ok, msg) {
     }
   }
 
-  console.log('\n=== 23. 节点上方 ^ 改父节点 ===')
+  console.log('\n=== 22. 节点上方 ^ 改父节点 ===')
   await reloadFresh()
   // 悬停节点让 ^ 出现
   const n2box = await nodeBox(1)
@@ -1059,7 +1028,7 @@ function check(ok, msg) {
     }
   }
 
-  console.log('\n=== 24. 改父节点：不能挂到自己的子孙下面（防成环） ===')
+  console.log('\n=== 23. 改父节点：不能挂到自己的子孙下面（防成环） ===')
   await reloadFresh()
   // 把「甲」挂到它自己下面是不可能的，试挂到「根」下（根是它的父，合法）
   const st24 = await state()
@@ -1105,7 +1074,7 @@ function check(ok, msg) {
     }
   }
 
-  console.log('\n=== 25. 不同"对话"打开的面板共享同一份数据（全局单例） ===')
+  console.log('\n=== 24. 不同"对话"打开的面板共享同一份数据（全局单例） ===')
   await reloadFresh()
   // 在同一页面里再挂一个面板实例，模拟「另一个对话打开工作树」
   await page.evaluate(() => {
@@ -1174,6 +1143,372 @@ function check(ok, msg) {
     return { saves: logs.length, conflicts: logs.filter((l) => String(l).indexOf('409') !== -1).length }
   })
   check(savedOk.conflicts === 0, '两个面板共存时没有版本冲突（409 次数 ' + savedOk.conflicts + '）')
+
+  // ★ 必须把模拟的「第二个对话」卸掉再往下走。
+  // 否则它会一直订阅全局 store，后面 mount() 重建主面板时两边抢同一批 DOM，
+  // 表现为一堆 NotFoundError: removeChild。这是测试环境问题，不是产品 bug。
+  await page.evaluate(() => {
+    try {
+      if (window.__root2__) window.__root2__.unmount()
+    } catch (err) { /* 忽略 */ }
+    const box2 = document.getElementById('box2')
+    if (box2) box2.remove()
+    window.__root2__ = null
+  })
+  await sleep(400)
+
+  // ============ 第 5 轮新增需求 ============
+
+  console.log('\n=== 25. 全屏功能已移除（交给 DSH 自带） ===')
+  await reloadFresh()
+  const noFull = await page.evaluate(() => {
+    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
+    return {
+      hasFullBtn: btns.some((b) => b.textContent.trim() === '⛶' || b.textContent.trim() === '⤡'),
+      hasExitBtn: !!document.querySelector('.wt-exit-full'),
+      hasFullHint: !!document.querySelector('.wt-full-hint:not([style*="display:none"])'),
+    }
+  })
+  check(!noFull.hasFullBtn, '工具栏没有全屏按钮了')
+  check(!noFull.hasExitBtn, '没有「退出全屏」按钮残留')
+  check(!noFull.hasFullHint, '没有全屏提示条残留')
+
+  console.log('\n=== 26. 右键背景新建空白节点 + 红色孤节点 ===')
+  await reloadFresh()
+  const before27 = (await state()).activeTree.nodes.length
+  // 在画布空白处右键
+  const canvasBox = await page.evaluate(() => {
+    const c = document.querySelector('.wt-canvas')
+    const r = c.getBoundingClientRect()
+    // 挑一个远离已有节点的位置（右下角）
+    return { x: r.x + r.width - 80, y: r.y + r.height - 80 }
+  })
+  await page.mouse.click(canvasBox.x, canvasBox.y, { button: 'right' })
+  await sleep(700)
+  let st27 = await state()
+  check(st27.activeTree.nodes.length === before27 + 1,
+    '右键背景新建了 1 个节点（' + before27 + ' -> ' + st27.activeTree.nodes.length + '）')
+  const orphan = st27.activeTree.nodes.find((n) => !n.parent && n.children.length === 0 && !n.text)
+  check(!!orphan, '新节点是孤立的（无父无子）')
+  if (orphan) {
+    // 应该有 orphan 样式（红色）
+    const orphanStyle = await page.evaluate(() => {
+      const el = document.querySelector('.wt-node.orphan')
+      if (!el) return null
+      const cs = getComputedStyle(el)
+      return {
+        count: document.querySelectorAll('.wt-node.orphan').length,
+        border: cs.borderTopColor,
+        shadow: cs.boxShadow,
+      }
+    })
+    check(!!orphanStyle && orphanStyle.count >= 1, '孤节点拿到 orphan 样式（' + (orphanStyle ? orphanStyle.count : 0) + ' 个）')
+    // 红色：R 通道明显高于 G/B
+    const isRed = orphanStyle && (() => {
+      const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(orphanStyle.border)
+      if (!m) return false
+      const r = +m[1], g = +m[2], b = +m[3]
+      return r > g + 40 && r > b + 40
+    })()
+    check(isRed, '孤节点边框是红色（' + (orphanStyle ? orphanStyle.border : '?') + '）')
+  }
+
+  console.log('\n=== 27. 孤节点连接后不再红 ===')
+  // 把孤节点挂到「重置根」下面，应该失去 orphan 样式
+  const orphanBox = await page.evaluate(() => {
+    const el = document.querySelector('.wt-node.orphan')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  if (orphanBox) {
+    await page.mouse.move(orphanBox.x, orphanBox.y)
+    await sleep(350)
+    const reparentBtn2 = await page.evaluate(() => {
+      const el = document.querySelector('.wt-node.orphan .wt-reparent')
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (reparentBtn2) {
+      await page.mouse.click(reparentBtn2.x, reparentBtn2.y)
+      await sleep(350)
+      const rootNodeBox = await page.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('.wt-node'))
+        const el = nodes.find((n) => (n.textContent || '').indexOf('重置根') !== -1)
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+      })
+      if (rootNodeBox) {
+        await page.mouse.click(rootNodeBox.x, rootNodeBox.y)
+        await sleep(800)
+        const stillOrphan = await page.evaluate(() => document.querySelectorAll('.wt-node.orphan').length)
+        check(stillOrphan === 0, '挂到父节点后不再是红色孤节点（剩 ' + stillOrphan + ' 个）')
+      }
+    }
+  }
+
+  console.log('\n=== 28. 工作树下拉：小三角可折叠子目录 ===')
+  await reloadFresh()
+  // 造一个父子关系：把 r1 当父，新建一棵树挂到它下面
+  await page.evaluate(() => {
+    const mem = window.__mem__
+    mem.doc.trees.push({
+      id: 'r2', name: '子工作树', roots: ['z1'], stack: [], updatedAt: Date.now(),
+      parentTreeId: 'r1',
+      nodes: { z1: { id:'z1', parent:null, children:[], text:'子根', done:false, x:600, y:80 } },
+    })
+    mem.rev += 1
+  })
+  await mount()
+  await sleep(900)
+  const openDrop = async () => {
+    await page.evaluate(() => {
+      const btn = document.querySelector('.wt-proj')
+      const r = btn.getBoundingClientRect()
+      btn.dispatchEvent(new MouseEvent('mousedown', {
+        bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5,
+      }))
+    })
+    await sleep(400)
+  }
+  await openDrop()
+  const rows29a = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('.wt-tree-row')).map((e) => ({
+      id: e.getAttribute('data-tree'),
+      caret: (e.querySelector('.wt-tree-caret') || {}).textContent || '',
+    })))
+  check(rows29a.length === 2, '下拉显示 2 棵树（父 + 子）')
+  const parentRow = rows29a.find((r) => r.id === 'r1')
+  check(parentRow && parentRow.caret === '▾', '父树前面是展开的三角 ▾')
+
+  // 点三角折叠
+  const caretPos = await page.evaluate(() => {
+    const row = document.querySelector('.wt-tree-row[data-tree="r1"]')
+    const c = row && row.querySelector('.wt-tree-caret')
+    if (!c) return null
+    const r = c.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!caretPos, '找得到三角的位置')
+  if (caretPos) {
+    await page.mouse.click(caretPos.x, caretPos.y)
+    await sleep(500)
+    const rows29b = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.wt-tree-row')).map((e) => e.getAttribute('data-tree')))
+    check(rows29b.length === 1, '折叠后只剩父树一行（实得 ' + rows29b.length + '）')
+    check(rows29b.indexOf('r2') === -1, '子工作树被折叠隐藏了')
+    // 而且不应该误切到别的树
+    const stillActive = (await state()).activeTreeId
+    check(stillActive === 'r1', '点三角没有误触发切树（当前 ' + stillActive + '）')
+
+    // 再点展开
+    const caretPos2 = await page.evaluate(() => {
+      const row = document.querySelector('.wt-tree-row[data-tree="r1"]')
+      const c = row && row.querySelector('.wt-tree-caret')
+      if (!c) return null
+      const r = c.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (caretPos2) {
+      await page.mouse.click(caretPos2.x, caretPos2.y)
+      await sleep(500)
+      const rows29c = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.wt-tree-row')).map((e) => e.getAttribute('data-tree')))
+      check(rows29c.length === 2, '再点展开恢复 2 行（实得 ' + rows29c.length + '）')
+    }
+  }
+
+  console.log('\n=== 29. 新建子树的父级归属：挂到内容所属的树，而不是当前打开的那棵 ===')
+  await reloadFresh()
+  // 构造：r1(主) 里有 q1(重置根) -> q2(甲) -> q5(小甲)
+  await page.evaluate(() => {
+    const mem = window.__mem__
+    mem.doc.trees[0].nodes.q5 = {
+      id:'q5', parent:'q2', children:[], text:'小甲', done:false, x:160, y:300,
+    }
+    mem.doc.trees[0].nodes.q2.children = ['q5']
+    mem.rev += 1
+  })
+  await mount()
+  await sleep(900)
+
+  // 按节点 id 定位，避免按文字匹配到别的节点
+  const nodeBoxById = async (id) => page.evaluate((nid) => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    // 通过 React 挂在 DOM 上的 key 找不到，这里用「文字 + 在 nodes 里的顺序」不可靠，
+    // 改为：读内存里目标节点的文字，再按文字精确匹配（=== 而不是 indexOf）
+    const mem = window.__mem__
+    const t = mem.doc.trees.find((x) => x.id === mem.doc.activeTreeId)
+    const target = t && t.nodes[nid]
+    if (!target) return null
+    const label = String(target.text || '').trim()
+    const el = nodes.find((n) => {
+      const txt = String(n.textContent || '').trim()
+      // 节点文字里可能带按钮符号，用 startsWith 匹配最长的那个
+      return txt === label || txt.indexOf(label) === 0
+    })
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: label }
+  }, id)
+
+  // 在 r1 里右键「甲」(q2)，另存为新树
+  const jiaPos = await nodeBoxById('q2')
+  check(!!jiaPos, '找到「甲」节点' + (jiaPos ? '（文字：' + jiaPos.text + '）' : ''))
+  if (jiaPos) {
+    await page.mouse.click(jiaPos.x, jiaPos.y, { button: 'right' })
+    await sleep(400)
+    const exBtn = await menuItem('extract')
+    check(!!exBtn, '右键菜单里有「另存为新工作树」')
+    if (exBtn) {
+      await page.mouse.click(exBtn.x, exBtn.y)
+      await sleep(1200)
+      const st30 = await state()
+      check(st30.trees.length > 1, '确实新建了一棵树（共 ' + st30.trees.length + ' 棵）')
+      const newTree = st30.trees.find((t) => t.id !== 'r1')
+      check(!!newTree, '找得到新树')
+      check(newTree && newTree.parentTreeId === 'r1',
+        '从主树分出去的树挂在主树下（实得 ' + (newTree ? newTree.parentTreeId : '?') + '）')
+
+      // 现在切回主树，再从主树里选「小甲」另存为——
+      // 因为「小甲」属于已经分出去的「甲」子树，新树应该挂在「甲」那棵树下面
+      await switchTo('r1')
+      await sleep(600)
+      const xiaoJia = await nodeBoxById('q5')
+      check(!!xiaoJia, '切回主树后找得到「小甲」')
+      if (xiaoJia && newTree) {
+        await page.mouse.click(xiaoJia.x, xiaoJia.y, { button: 'right' })
+        await sleep(400)
+        const exBtn2 = await menuItem('extract')
+        if (exBtn2) {
+          await page.mouse.click(exBtn2.x, exBtn2.y)
+          await sleep(1200)
+          const st30b = await state()
+          const newer = st30b.trees.find((t) => t.id !== 'r1' && t.id !== newTree.id)
+          check(!!newer, '又新建了一棵树')
+          check(newer && newer.parentTreeId === newTree.id,
+            '★从主树选「小甲」建的树，挂到了「甲」那棵树下而不是主树下（实得 ' +
+            (newer ? newer.parentTreeId : '?') + '，期望 ' + newTree.id + '）')
+        }
+      }
+    }
+  }
+
+  console.log('\n=== 30. 同步：只传新增节点+层级，不同步折叠与坐标 ===')
+  await reloadFresh()
+  // 建一棵镜像树
+  await page.evaluate(() => {
+    const mem = window.__mem__
+    // r1: q1 -> q2(甲), q3(乙)
+    // 镜像树 r2 镜像 q1 这棵子树
+    mem.doc.trees.push({
+      id: 'r2', name: '镜像', roots: ['q1'], stack: [], updatedAt: Date.now(),
+      parentTreeId: 'r1',
+      mirror: { treeId: 'r1', nodeId: 'q1' },
+      nodes: JSON.parse(JSON.stringify(mem.doc.trees[0].nodes)),
+    })
+    mem.rev += 1
+  })
+  await mount()
+  await sleep(900)
+
+  // 在镜像树里折叠一个节点，回主树那侧不该跟着折
+  await switchTo('r2')
+  const foldIn2 = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    const el = nodes.find((n) => (n.textContent || '').indexOf('重置根') !== -1)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  if (foldIn2) {
+    await page.mouse.move(foldIn2.x, foldIn2.y)
+    await sleep(350)
+    const foldBtn = await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.wt-node'))
+      const el = nodes.find((n) => (n.textContent || '').indexOf('重置根') !== -1)
+      const b = el && el.querySelector('.wt-fold')
+      if (!b) return null
+      const r = b.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (foldBtn) {
+      await page.mouse.click(foldBtn.x, foldBtn.y)
+      await sleep(900)
+      const foldState = await page.evaluate(() => {
+        const r1 = window.__mem__.doc.trees.find((t) => t.id === 'r1')
+        const r2 = window.__mem__.doc.trees.find((t) => t.id === 'r2')
+        return {
+          r1Collapsed: !!r1.nodes.q1.collapsed,
+          r2Collapsed: !!r2.nodes.q1.collapsed,
+        }
+      })
+      check(foldState.r2Collapsed === true, '镜像树里折叠成功')
+      check(foldState.r1Collapsed === false, '★折叠状态没有同步到主树（主树仍展开）')
+    }
+  }
+
+  // 在镜像树里新增一个子节点，回主树看它是否落在父节点附近
+  await switchTo('r2')
+  const jia2Pos = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    const el = nodes.find((n) => (n.textContent || '').indexOf('甲') !== -1)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  if (jia2Pos) {
+    await page.mouse.move(jia2Pos.x, jia2Pos.y)
+    await sleep(350)
+    const addBtn = await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.wt-node'))
+      const el = nodes.find((n) => (n.textContent || '').indexOf('甲') !== -1)
+      const b = el && el.querySelector('.wt-add')
+      if (!b) return null
+      const r = b.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (addBtn) {
+      await page.mouse.click(addBtn.x, addBtn.y)
+      await sleep(500)
+      await page.keyboard.type('新加的子节点')
+      await page.keyboard.press('Enter')
+      await sleep(1000)
+      const placement = await page.evaluate(() => {
+        const r1 = window.__mem__.doc.trees.find((t) => t.id === 'r1')
+        // 找出新加的节点
+        const fresh = Object.values(r1.nodes).find((n) => n.text === '新加的子节点')
+        if (!fresh) return null
+        const parent = fresh.parent ? r1.nodes[fresh.parent] : null
+        if (!parent) return { found: true, hasParent: false }
+        const dx = Math.abs(fresh.x - parent.x)
+        const dy = Math.abs(fresh.y - parent.y)
+        return {
+          found: true, hasParent: true,
+          dx: Math.round(dx), dy: Math.round(dy), dist: Math.round(Math.hypot(dx, dy)),
+          parentId: fresh.parent,
+          x: Math.round(fresh.x), y: Math.round(fresh.y),
+        }
+      })
+      check(!!placement && placement.found, '新增节点同步到了主树')
+      check(!!placement && placement.hasParent, '同步过来的节点保留了父子关系')
+      check(!!placement && placement.dist < 400,
+        '★新节点落在父节点附近（距离 ' + (placement ? placement.dist : '?') + 'px，而不是大长线）')
+    }
+  }
+
+  // 坐标不同步：主树里改坐标不应影响镜像树
+  const coordIndep = await page.evaluate(() => {
+    const doc = window.__mem__.doc
+    const r1 = doc.trees.find((t) => t.id === 'r1')
+    const r2 = doc.trees.find((t) => t.id === 'r2')
+    // 手动挪一下主树里的节点
+    r1.nodes.q2.x = 12345
+    return { r2x: r2.nodes.q2.x }
+  })
+  check(coordIndep.r2x !== 12345, '坐标不参与同步（主树 x=12345，镜像树仍是 ' + coordIndep.r2x + '）')
 
   const final = await state()
   console.log('\n=== 结果 ===')

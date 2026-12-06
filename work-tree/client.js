@@ -200,6 +200,69 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** 树在分级里的深度（根级 = 0）。 */
+    function treeDepth(doc, treeId) {
+      let depth = 0
+      let cur = doc.trees.find((t) => t.id === treeId)
+      const guard = new Set()
+      while (cur && cur.parentTreeId && guard.size < 40) {
+        if (guard.has(cur.id)) break
+        guard.add(cur.id)
+        const p = doc.trees.find((t) => t.id === cur.parentTreeId)
+        if (!p) break
+        depth += 1
+        cur = p
+      }
+      return depth
+    }
+
+    /** 分级层级上限。超过这个深度就拒绝继续往下挂，避免无限套娃。 */
+    const MAX_TREE_DEPTH = 8
+
+    /**
+     * ★ 新分出去的树应该挂在哪棵树的下面？
+     *
+     * 用户的要求（原话）：
+     *   「即使我从测试树里选择"阿斯加德哈萨克"节点创建为新的工作树，
+     *     它在所有工作树目录里应该是安师大的子目录而不是测试树的子目录。」
+     *
+     * 也就是说：不能无脑挂到「当前打开的那棵树」下面，
+     * 而要找到**这个节点所属内容已经被分出去的那棵树**。
+     *
+     * 判断方法：
+     *   1. 遍历所有已有的镜像树，看它们是否「含有所在子树的一部分」——
+     *      即镜像树的根节点是 nodeId 的祖先（或就是它自己）。
+     *      这说明这块内容已经在别处有一棵树了，新树应该挂在**那棵**下面。
+     *   2. 选深度最大的那个（最贴近、最具体的归属）。
+     *   3. 找不到就退回当前树的 id（普通情况：从主树分出去）。
+     */
+    function findTreeParentForNode(doc, currentTreeId, nodeId) {
+      const current = doc.trees.find((t) => t.id === currentTreeId)
+      if (!current || !current.nodes[nodeId]) return currentTreeId
+      // 严格祖先链（**不含自己**）：
+      // 给「自己」建树时，它自己不算「已经归属到别处」，
+      // 所以应该挂在当前树下面。只有给「别人已经分出去的那块内容里的节点」
+      // 建树时，才挂到那块内容所属的树下面。
+      const ancestors = new Set()
+      let cursor = current.nodes[nodeId]
+      let guard = 0
+      while (cursor && cursor.parent && guard++ < 500) {
+        cursor = current.nodes[cursor.parent]
+        if (cursor) ancestors.add(cursor.id)
+      }
+      let best = null
+      for (const tree of doc.trees) {
+        const m = tree.mirror
+        if (!m || tree.id === currentTreeId) continue
+        if (m.treeId !== currentTreeId) continue // 只考虑直接对着当前树的镜像
+        // 这棵镜像树的根，必须是 nodeId 的**严格祖先**
+        if (!ancestors.has(m.nodeId)) continue
+        const d = treeDepth(doc, tree.id)
+        if (!best || d > best.depth) best = { tree, depth: d }
+      }
+      return best ? best.tree.id : currentTreeId
+    }
+
     // ------------------------------------------------------------ 镜像同步
     //
     // 「另存为新工作树」不再是拷贝后就各走各的，而是建立一条镜像关系：
@@ -211,7 +274,13 @@ window.__ModuleLoader__.load({
     // 因此同步只做一件事：把「刚被修改的那一侧」的内容推给另一侧。
     // **坐标不在同步范围内** —— 每棵树有自己的摆放，这是刻意保留的自由。
 
-    /** 把内容字段从 src 拷到 dst（不含 id / 坐标）。 */
+    /**
+     * 把内容字段从 src 拷到 dst。
+     *
+     * ★ 不同步的字段（用户明确要求）：
+     *   - `collapsed` 折叠状态：两边各看各的，我在这边折叠不该影响那边
+     *   - `x` / `y` 坐标：每棵树有自己的摆放自由
+     */
     function copyNodeContent(dst, src) {
       dst.text = src.text
       dst.done = src.done
@@ -219,20 +288,185 @@ window.__ModuleLoader__.load({
       else dst.status = src.status
       dst.links = Array.isArray(src.links) ? src.links.map((l) => Object.assign({}, l)) : []
       dst.createdAt = src.createdAt
-      dst.collapsed = Boolean(src.collapsed)
+      // collapsed 刻意不拷 —— 折叠是「看」的状态，不是内容
     }
 
-    /** 同步过程中新出现的节点没有坐标，用一次自动排版给它们找落点。 */
+    /** 节点是否「孤节点」：没父也没子，等于没连接任何东西。 */
+    function isOrphanNode(tree, node) {
+      if (!node) return false
+      if (node.parent) return false
+      const parent = null
+      void parent
+      if (Array.isArray(node.children) && node.children.length) return false
+      // 还要确认它确实在 roots 里（正常根节点），否则就是异常数据
+      return Array.isArray(tree.roots) && tree.roots.indexOf(node.id) !== -1
+    }
+
+    // ------------------------------------------------------------ 摆放算法
+    //
+    // 用户的要求（原话）：
+    //   「同步之后它的位置应该放在离这个新节点父节点位置较近的地方，
+    //     而不是大长线，我得缩小看半天才找到新节点在哪」
+    //   「优先考虑不遮挡其他节点的位置再考虑距离」
+    //   「如果没位置放下，最小微调其他节点以放下这个新节点」
+    //
+    // 做法（思路和 React Flow / Graphviz 的增量布局一致）：
+    //   1. 在父节点周围由近到远试若干候选位（正下方优先，然后是左右、更远的环）
+    //   2. 每个候选位检查是否和已有节点重叠（矩形相交，含间距）
+    //   3. 第一个不重叠的位置就是答案
+    //   4. 全都不行，就选「重叠面积最小」的位置，并把与它重叠的节点
+    //      往外推一点点（最小位移），给新节点腾地方
+
+    const PLACE_PAD = 14 // 节点之间至少留的间隙
+
+    function rectsOverlap(a, b, pad) {
+      const p = pad === undefined ? 0 : pad
+      return !(
+        a.x + a.w / 2 + p <= b.x - b.w / 2 ||
+        b.x + b.w / 2 + p <= a.x - a.w / 2 ||
+        a.y + a.h / 2 + p <= b.y - b.h / 2 ||
+        b.y + b.h / 2 + p <= a.y - a.h / 2
+      )
+    }
+
+    function overlapArea(a, b) {
+      const ax1 = a.x - a.w / 2
+      const ax2 = a.x + a.w / 2
+      const ay1 = a.y - a.h / 2
+      const ay2 = a.y + a.h / 2
+      const bx1 = b.x - b.w / 2
+      const bx2 = b.x + b.w / 2
+      const by1 = b.y - b.h / 2
+      const by2 = b.y + b.h / 2
+      const w = Math.min(ax2, bx2) - Math.max(ax1, bx1)
+      const h = Math.min(ay2, by2) - Math.max(ay1, by1)
+      if (w <= 0 || h <= 0) return 0
+      return w * h
+    }
+
+    /** 树里所有「有坐标」的节点矩形，供碰撞检测用（可排除某些 id）。 */
+    function nodeRects(tree, excludeIds) {
+      const out = []
+      const ex = excludeIds || null
+      for (const n of Object.values(tree.nodes)) {
+        if (ex && ex.has(n.id)) continue
+        if (typeof n.x !== 'number' || typeof n.y !== 'number') continue
+        const s = nodeSize(n)
+        out.push({ id: n.id, x: n.x, y: n.y, w: s.w, h: s.h })
+      }
+      return out
+    }
+
+    /**
+     * 给一个新节点在 parent 附近找一个不遮挡的落点。
+     * 返回 { x, y }（节点中心坐标），必要时会微调附近节点。
+     */
+    function findFreeSpot(tree, newNode, parentNode, excludeIds) {
+      const size = nodeSize(newNode)
+      const ex = excludeIds || new Set()
+      ex.add(newNode.id)
+      const others = nodeRects(tree, ex)
+
+      // 父节点没坐标：给个默认位置
+      if (!parentNode || typeof parentNode.x !== 'number' || typeof parentNode.y !== 'number') {
+        return { x: 80, y: 80 }
+      }
+      const ps = nodeSize(parentNode)
+      const baseX = parentNode.x
+      const baseY = parentNode.y
+
+      // 候选点：以父节点为中心，由近到远
+      // 第一圈：正下方（最符合「子节点在父节点下面」的心智）
+      const dy = ps.h / 2 + PLACE_PAD + size.h / 2
+      const dx = ps.w / 2 + PLACE_PAD + size.w / 2
+      const candidates = [
+        { x: baseX, y: baseY + dy },                      // 正下
+        { x: baseX - dx, y: baseY + dy * 0.75 },          // 左下
+        { x: baseX + dx, y: baseY + dy * 0.75 },          // 右下
+        { x: baseX - dx, y: baseY },                      // 左
+        { x: baseX + dx, y: baseY },                      // 右
+        { x: baseX, y: baseY + dy * 1.9 },                // 更下
+        { x: baseX - dx, y: baseY + dy * 1.6 },
+        { x: baseX + dx, y: baseY + dy * 1.6 },
+        { x: baseX, y: baseY - dy * 0.9 },                // 上
+        { x: baseX - dx * 1.6, y: baseY + dy },
+        { x: baseX + dx * 1.6, y: baseY + dy },
+      ]
+
+      const fits = (cx, cy) => {
+        const probe = { x: cx, y: cy, w: size.w, h: size.h }
+        for (const r of others) {
+          if (rectsOverlap(probe, r, PLACE_PAD)) return false
+        }
+        return true
+      }
+
+      for (const c of candidates) {
+        if (fits(c.x, c.y)) return { x: Math.round(c.x), y: Math.round(c.y) }
+      }
+
+      // 候选都撞了：向外一圈圈扩散找空位（最多 6 环）
+      for (let ring = 1; ring <= 6; ring += 1) {
+        const rx = dx * (1 + ring * 0.8)
+        const ry = dy * (1 + ring * 0.8)
+        const steps = 8 + ring * 4
+        for (let i = 0; i < steps; i += 1) {
+          const ang = (Math.PI * 2 * i) / steps
+          const cx = baseX + Math.cos(ang) * rx
+          const cy = baseY + Math.sin(ang) * ry
+          if (fits(cx, cy)) return { x: Math.round(cx), y: Math.round(cy) }
+        }
+      }
+
+      // 实在放不下：选重叠最小的候选位，并把挡路的节点推开一点
+      let bestSpot = { x: baseX, y: baseY + dy }
+      let bestArea = Infinity
+      for (const c of candidates) {
+        const probe = { x: c.x, y: c.y, w: size.w, h: size.h }
+        let area = 0
+        for (const r of others) area += overlapArea(probe, r)
+        if (area < bestArea) {
+          bestArea = area
+          bestSpot = c
+        }
+      }
+      // 微调：把和它重叠的节点沿「远离新节点」的方向推出去，最小位移
+      const probe = { x: bestSpot.x, y: bestSpot.y, w: size.w, h: size.h }
+      for (const r of others) {
+        if (!rectsOverlap(probe, r, PLACE_PAD)) continue
+        const target = tree.nodes[r.id]
+        if (!target) continue
+        // 只推一点点：刚好够分开就好
+        const needX = (probe.w + r.w) / 2 + PLACE_PAD - Math.abs(probe.x - r.x)
+        const needY = (probe.h + r.h) / 2 + PLACE_PAD - Math.abs(probe.y - r.y)
+        if (needY <= needX) {
+          // 上下推更省距离
+          const dir = r.y >= probe.y ? 1 : -1
+          target.y = Math.round(r.y + dir * needY)
+        } else {
+          const dir = r.x >= probe.x ? 1 : -1
+          target.x = Math.round(r.x + dir * needX)
+        }
+      }
+      return { x: Math.round(bestSpot.x), y: Math.round(bestSpot.y) }
+    }
+
+    /**
+     * 同步过程中新出现的节点：在它的父节点附近找位置。
+     * 已经有坐标的节点不动（两边摆放独立）。
+     */
     function placeNewNodes(tree) {
       const need = Object.values(tree.nodes).filter(
-        (n) => typeof n.x !== 'number' || typeof n.y !== 'number' || n._newPos === true,
+        (n) => n._newPos === true || typeof n.x !== 'number' || typeof n.y !== 'number',
       )
       if (!need.length) return
-      const laid = tidyPositions(tree)
+      // 按层级排序：先放浅层的，这样子节点能找到已经放好的父节点
+      need.sort((a, b) => depthOf(tree, a.id) - depthOf(tree, b.id))
       for (const n of need) {
-        const p = laid.get(n.id)
-        n.x = p ? Math.round(p.x) : 40
-        n.y = p ? Math.round(p.y) : 40
+        const parent = n.parent ? tree.nodes[n.parent] : null
+        const spot = findFreeSpot(tree, n, parent, null)
+        n.x = spot.x
+        n.y = spot.y
         delete n._newPos
       }
     }
@@ -249,7 +483,7 @@ window.__ModuleLoader__.load({
 
     /**
      * 把源树里以 rootId 为根的子树灌进目标树（覆盖目标树里的同名区域）。
-     * 目标树里已有同 id 节点时保留其坐标，只更新内容。
+     * 目标树里已有同 id 节点时保留其坐标和折叠状态，只更新内容。
      */
     function pourSubtreeInto(sourceTree, rootId, targetTree, rootParentId) {
       const wanted = collectSubtree(sourceTree, rootId, [])
@@ -268,8 +502,14 @@ window.__ModuleLoader__.load({
         const src = sourceTree.nodes[id]
         if (!src) continue
         const keep = targetTree.nodes[id]
+        // 新节点标记 _newPos，之后按「就近不遮挡」规则摆；老节点保留原坐标
+        const isNew = !keep
         const dst = keep || { id, x: undefined, y: undefined, _newPos: true }
+        const keepCollapsed = keep ? keep.collapsed : undefined
         copyNodeContent(dst, src)
+        // 折叠状态不从源树同步过来
+        if (keepCollapsed !== undefined) dst.collapsed = keepCollapsed
+        else if (isNew) dst.collapsed = false
         dst.parent = id === rootId ? rootParentId : src.parent
         dst.children = Array.isArray(src.children) ? src.children.slice() : []
         targetTree.nodes[id] = dst
@@ -280,6 +520,23 @@ window.__ModuleLoader__.load({
     /**
      * 双向同步所有镜像对。changedTreeId 是「刚被改动的那棵树」。
      * 返回是否发生了同步（供 commit 决定要不要继续）。
+     */
+    /**
+     * 双向同步所有镜像对。changedTreeId 是「刚被改动的那棵树」。
+     * 返回是否发生了同步（供 commit 决定要不要继续）。
+     *
+     * ★ 孤节点的特殊规则（用户明确要求）：
+     *
+     *   - **主树里新建的孤节点 → 不同步到子树。**
+     *     理由：主树是全集，主树里冒出个还没归类的想法，不该污染子树的视野。
+     *
+     *   - **子树里新建的孤节点 → 要同步到主树**，
+     *     并且摆在「主树里对应那棵树（镜像根）的附近」。
+     *     理由：用户在子树里干活时冒出的想法，主树也得知道。
+     *
+     *   实现方式：pourSubtreeInto 只灌「源树里 rootId 这棵子树」的内容，
+     *   孤节点不在子树里（它没有父），所以本来就不会被带过去。
+     *   这里额外做一次「从镜像树捞孤节点补进源树」。
      */
     function syncMirrors(doc, changedTreeId) {
       if (!doc || !Array.isArray(doc.trees) || !changedTreeId) return false
@@ -309,6 +566,7 @@ window.__ModuleLoader__.load({
           // 源 → 镜像：整棵镜像树就是这个子树
           pourSubtreeInto(sourceTree, rootId, mirrorTree, null)
           mirrorTree.roots = [rootId]
+          // 注意：源树的孤节点不在 rootId 子树里，所以自动被排除，符合要求。
         } else {
           // 镜像 → 源：把镜像树的内容灌回源里那个位置
           const rootParent = sourceTree.nodes[rootId].parent
@@ -320,6 +578,26 @@ window.__ModuleLoader__.load({
           sourceTree.roots = sourceTree.roots.filter((r) => Boolean(sourceTree.nodes[r]))
           if (!sourceTree.roots.length) sourceTree.roots = [rootId]
           sourceTree.roots = sourceTree.roots.filter((r, i, arr) => arr.indexOf(r) === i)
+
+          // ★ 额外：把镜像树里的孤节点补进源树，摆在镜像根附近
+          const mirrorRoot = mirrorTree.nodes[rootId]
+          for (const node of Object.values(mirrorTree.nodes)) {
+            if (!isOrphanNode(mirrorTree, node)) continue
+            if (node.id === rootId) continue
+            if (sourceTree.nodes[node.id]) continue // 已经有了
+            const copy = clone(node)
+            copy.parent = null
+            copy.children = []
+            copy._newPos = true
+            sourceTree.nodes[node.id] = copy
+            if (sourceTree.roots.indexOf(node.id) === -1) sourceTree.roots.push(node.id)
+            // 摆在镜像根（也就是源树里对应那个节点）附近
+            const spot = findFreeSpot(sourceTree, copy, mirrorRoot, null)
+            copy.x = spot.x
+            copy.y = spot.y
+            delete copy._newPos
+            touched = true
+          }
         }
         touched = true
       }
@@ -867,25 +1145,20 @@ window.__ModuleLoader__.load({
       '  --wt-bg:var(--dsw-bg,var(--dsw-bg-panel,#1b1c1f));',
       '  --wt-blue:#4d6bfe;',
       '  --wt-green:#2f9e5b;',
+      '  --wt-red:#e05252;',
       '  --wt-danger:var(--dsw-alias-state-error-primary,#e5484d);',
+      /* ★ 全插件统一的一套浮层阴影。所有「浮在内容上面的东西」
+         （菜单、tooltip、提示条）都用这一条，不许各自定义，
+         否则会出现「这个阴影重、那个轻」的观感不一致。
+         数值与右键菜单保持一致（这是用户认可的强度）。 */
+      '  --wt-shadow:0 12px 34px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.4);',
       '  color:var(--wt-fg)}',
       '.wt-root{display:flex;flex-direction:column;height:100%;min-height:0;',
       '  --wt-canvas:color-mix(in srgb, #7c8496 7%, var(--wt-bg));',
       '  --wt-dot:color-mix(in srgb, #7c8496 26%, transparent);',
       '  font-size:13px}',
-      /* 全屏：只盖住主内容区，不盖住宿主的顶部栏和左侧栏 ——
-         这样即使想不起 Esc，也能点侧栏切走 / 点会话列表。 */
-      '.wt-root.wt-full{position:fixed;inset:0;z-index:600;background:var(--wt-bg);',
-      '  box-shadow:0 0 0 1px var(--wt-line)}',
-      /* 退出全屏按钮：醒目的文字按钮，避免"找不到怎么退" */
-      '.wt-exit-full{font-size:11.5px;padding:0 9px}',
-      /* 画布左下角的"退出全屏"提示，兜底用 */
-      '.wt-full-hint{position:absolute;left:10px;bottom:10px;z-index:7;',
-      '  display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:7px;',
-      '  font-size:11px;color:var(--wt-fg);pointer-events:auto;',
-      '  background:color-mix(in srgb,var(--wt-panel) 92%,transparent);',
-      '  border:1px solid var(--wt-line);box-shadow:0 3px 12px rgba(0,0,0,.35)}',
-      '.wt-full-hint button{cursor:pointer}',
+      /* 全屏功能已交给 DSH 自带的右侧栏全屏按钮，这里不再重复实现。
+         下面两个类先留着（老版本可能还在引用），但已经没有入口了。 */
       /* 自绘 tooltip：和原生 title 说再见。
          ★ 它挂在 document.body 上（不在 .wt-root 里），所以这里必须
            自己写死颜色 —— var(--wt-panel) 在这里取不到值，
@@ -894,8 +1167,9 @@ window.__ModuleLoader__.load({
       '  padding:5px 9px;border-radius:6px;font-size:11.5px;line-height:1.5;',
       '  color:#e6e6e9;background:#2b2c31;',
       '  border:1px solid rgba(255,255,255,.16);',
-      '  box-shadow:0 6px 20px rgba(0,0,0,.55);pointer-events:none;',
-      '  white-space:pre-wrap;word-break:break-word}',
+      /* 和右键菜单同一套阴影 */
+      '  box-shadow:0 12px 34px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.4);',
+      '  pointer-events:none;white-space:pre-wrap;word-break:break-word}',
       '.wt-top{display:flex;align-items:center;gap:5px;padding:7px 8px;',
       '  border-bottom:1px solid var(--wt-line);flex:none}',
       '.wt-proj{height:24px;min-width:0;flex:1;border:1px solid var(--wt-line);border-radius:6px;',
@@ -934,7 +1208,7 @@ window.__ModuleLoader__.load({
       '  font-size:12px;line-height:1;cursor:pointer;z-index:7;',
       '  color:var(--wt-danger);background:var(--wt-panel);',
       '  border:1px solid color-mix(in srgb,var(--wt-danger) 50%,transparent);',
-      '  box-shadow:0 2px 8px rgba(0,0,0,.35);pointer-events:none;',
+      '  box-shadow:0 2px 6px rgba(0,0,0,.3);pointer-events:none;',
       '  opacity:0;transform:scale(.7);transition:opacity .12s,transform .12s}',
       '.wt-edge-cut.show{opacity:1;transform:scale(1);pointer-events:auto}',
       '.wt-edge-cut:hover{background:var(--wt-danger);color:#fff}',
@@ -983,7 +1257,21 @@ window.__ModuleLoader__.load({
       '.wt-node.done:hover{box-shadow:0 0 0 1px color-mix(in srgb,var(--wt-green) 42%,transparent),',
       '    0 0 17px color-mix(in srgb,var(--wt-green) 58%,transparent)}',
       '.wt-node.empty{color:var(--wt-dim);font-style:italic}',
-      '.wt-node.dragging{box-shadow:0 8px 20px rgba(0,0,0,.22);opacity:.95;',
+      /* ★ 孤节点：没有任何父子连接，也不属于任何树根的子级。
+         它表示「先记下来，还没想好归到哪」。
+         用红色边框 + 淡红底 + 左侧红色竖条，一眼能看出来。 */
+      '.wt-node.orphan{border-color:color-mix(in srgb,var(--wt-red) 70%,transparent);',
+      '  background:color-mix(in srgb,var(--wt-red) 13%,var(--wt-panel));',
+      '  box-shadow:0 1px 3px rgba(0,0,0,.10),',
+      '    inset 3px 0 0 0 var(--wt-red)}',
+      '.wt-node.orphan:hover{border-color:var(--wt-red);',
+      '  box-shadow:0 2px 8px rgba(0,0,0,.16),inset 3px 0 0 0 var(--wt-red)}',
+      '.wt-node.orphan.sel{box-shadow:0 0 0 3px color-mix(in srgb,var(--wt-red) 26%,transparent),',
+      '    inset 3px 0 0 0 var(--wt-red)}',
+      '.wt-node.orphan .wt-reparent{',
+      '  border-color:color-mix(in srgb,var(--wt-red) 60%,transparent);color:var(--wt-red)}',
+      '.wt-node.orphan .wt-reparent:hover{background:var(--wt-red);color:#fff}',
+      '.wt-node.dragging{box-shadow:0 4px 14px rgba(0,0,0,.22);opacity:.95;',
       '  cursor:grabbing;z-index:5}',
       /* 多行文字：行由用户自己敲 \n 决定，不自动折行。
          超出行数上限才裁。白色-space:pre ⇒ 一行就是一行，宽度不够就裁尾部。 */
@@ -1008,26 +1296,33 @@ window.__ModuleLoader__.load({
       '  font-size:9px;line-height:12px;text-align:center;opacity:0;pointer-events:none;',
       '  transition:opacity .1s}',
       '.wt-node.folded:hover .wt-fold-cnt{opacity:1}',
-      /* 关联对话：一个带聊天气泡图标的小按钮。
-         用图标而不是纯色块，是为了「一眼看出这是对话」；
-         圆角 + 描边让它看起来就是能点的按钮。 */
-      '.wt-link{flex:none;margin-left:6px;width:21px;height:21px;border-radius:6px;',
+      /* ★ 关联对话按钮。
+         设计要求：不管节点是「未完成蓝」「已完成绿」还是「孤节点红」，
+         这个按钮都必须一眼看见、一眼知道是「跳到对话」。
+         做法：**不跟随节点配色**，永远用同一种实心蓝底 + 白色气泡图标。
+         实心色块在浅底的蓝/绿/红节点上都是最强的对比，
+         再加一圈半透明白描边把它和节点底色隔开。 */
+      '.wt-link{flex:none;margin-left:7px;width:24px;height:24px;border-radius:7px;',
       '  cursor:pointer;position:relative;display:inline-flex;align-items:center;',
-      '  justify-content:center;color:var(--wt-blue);',
-      '  border:1px solid color-mix(in srgb,var(--wt-blue) 32%,transparent);',
-      '  background:color-mix(in srgb,var(--wt-blue) 10%,transparent);',
-      '  transition:background .13s,color .13s,border-color .13s,transform .13s}',
-      '.wt-link:hover{background:var(--wt-blue);color:#fff;',
-      '  border-color:var(--wt-blue);transform:scale(1.08);',
-      '  box-shadow:0 2px 8px color-mix(in srgb,var(--wt-blue) 45%,transparent)}',
-      '.wt-link:active{transform:scale(.96)}',
+      '  justify-content:center;color:#fff;',
+      '  background:linear-gradient(180deg,#6d87ff,#4d6bfe);',
+      '  border:1px solid rgba(255,255,255,.35);',
+      '  box-shadow:0 1px 4px rgba(0,0,0,.32),0 0 0 1px rgba(0,0,0,.06);',
+      '  transition:transform .13s,box-shadow .13s,filter .13s}',
+      '.wt-link:hover{transform:scale(1.12);filter:brightness(1.12);',
+      '  box-shadow:0 3px 10px rgba(77,107,254,.6),0 0 0 1px rgba(255,255,255,.4)}',
+      '.wt-link:active{transform:scale(.97)}',
       '.wt-link svg{display:block;pointer-events:none}',
       /* 多个关联时的小数字角标 */
-      '.wt-link .cnt{position:absolute;right:-4px;top:-4px;min-width:11px;height:11px;',
-      '  border-radius:6px;background:var(--wt-blue);color:#fff;font-size:8px;line-height:11px;',
-      '  text-align:center;padding:0 2px;font-weight:600;',
-      '  box-shadow:0 0 0 1.5px var(--wt-panel)}',
-      '.wt-link:hover .cnt{background:#fff;color:var(--wt-blue)}',
+      '.wt-link .cnt{position:absolute;right:-5px;top:-5px;min-width:12px;height:12px;',
+      '  border-radius:6px;background:#fff;color:var(--wt-blue);font-size:9px;line-height:12px;',
+      '  text-align:center;padding:0 2px;font-weight:700;',
+      '  box-shadow:0 0 0 1.5px var(--wt-blue)}',
+      /* 绿节点 / 红节点上再补一层外发光，进一步拉开对比 */
+      '.wt-node.done .wt-link{box-shadow:0 1px 4px rgba(0,0,0,.32),',
+      '    0 0 0 1.5px rgba(47,158,91,.5)}',
+      '.wt-node.orphan .wt-link{box-shadow:0 1px 4px rgba(0,0,0,.32),',
+      '    0 0 0 1.5px rgba(224,82,82,.55)}',
       '.wt-add{position:absolute;right:-9px;bottom:-9px;width:17px;height:17px;',
       '  border-radius:50%;border:1px solid color-mix(in srgb,var(--wt-blue) 55%,transparent);',
       '  background:var(--wt-panel);color:var(--wt-blue);font-size:12px;line-height:15px;',
@@ -1126,7 +1421,6 @@ window.__ModuleLoader__.load({
       saving: false,
       undo: [],
       clip: null,
-      expanded: false,
       // 载入进行中标记，避免多个实例同时 load
       loading: null,
       listeners: new Set(),
@@ -1281,18 +1575,19 @@ window.__ModuleLoader__.load({
       const [menu, setMenu] = useState(null)
       const [hoverEdge, setHoverEdge] = useState(null)
       const [linking, setLinking] = useState(null)
+      // 工作树下拉里每一行的折叠状态。放在组件状态而不是 menu 里，
+      // 否则菜单一关就忘了，展开状态会自己弹回去。
+      const [treeFolded, setTreeFolded] = useState(() => ({}))
 
       const doc = STORE.doc
       const phase = STORE.phase
       const error = STORE.error
       const conflict = STORE.conflict
       const saving = STORE.saving
-      const expanded = STORE.expanded
       const clip = STORE.clip
       const undoDepth = STORE.undo.length
 
       const setClip = useCallback((value) => setStore({ clip: value }), [])
-      const setExpanded = useCallback((value) => setStore({ expanded: value }), [])
       const setError = useCallback((value) => setStore({ error: value }), [])
       const setPhase = useCallback((value) => setStore({ phase: value }), [])
 
@@ -1376,11 +1671,6 @@ window.__ModuleLoader__.load({
         const t = setTimeout(() => fitRef.current && fitRef.current(), 40)
         return () => clearTimeout(t)
       }, [phase, tree])
-
-      useEffect(() => {
-        const t = setTimeout(() => fitRef.current && fitRef.current(), 60)
-        return () => clearTimeout(t)
-      }, [expanded])
 
       const zoomAt = useCallback((mx, my, factor) => {
         setView((prev) => {
@@ -1612,6 +1902,34 @@ window.__ModuleLoader__.load({
         [commit],
       )
 
+      /**
+       * 在画布上某个位置新建一个**孤立空白节点**：
+       * 没有父、没有子，因此显示为红色（还没归类）。
+       * 用户可以之后用 ^ 改父节点把它挂到某处。
+       */
+      const createOrphanNode = useCallback(
+        (wx, wy) => {
+          const created = commit((next) => {
+            const t = getTree(next)
+            if (!t) return null
+            const node = makeNode(null, '', wx, wy)
+            t.nodes[node.id] = node
+            t.roots.push(node.id)
+            t.focusId = node.id
+            t.updatedAt = Date.now()
+            return node.id
+          }, { label: '新建空白节点' })
+          if (created) {
+            setSel(created)
+            setEditing(created)
+            setError('已新建空白节点（红色表示还没归类，用 ^ 把它挂到某处）')
+            setTimeout(() => setError(''), 3000)
+          }
+          return created
+        },
+        [commit],
+      )
+
       const removeNode = useCallback(
         (id) => {
           const nextSel = commit((next) => {
@@ -1832,9 +2150,17 @@ window.__ModuleLoader__.load({
        */
       const extractSubtree = useCallback(
         (rootId, name) => {
+          let depthError = false
           const newTreeId = commit((next) => {
             const t = getTree(next)
             if (!t || !t.nodes[rootId]) return null
+            // ★ 新树应该挂到「这块内容已经归属的那棵树」下面，而不是无脑挂当前树。
+            const parentTreeId = findTreeParentForNode(next, t.id, rootId)
+            // 层级上限：已经在最深层就不许再往下套
+            if (treeDepth(next, parentTreeId) + 1 > MAX_TREE_DEPTH) {
+              depthError = true
+              return null
+            }
             const ids = collectSubtree(t, rootId, [])
             // 以原树里子树的最小左上角为基准平移，新树从 (60,60) 开始摆。
             let minX = Infinity
@@ -1870,14 +2196,19 @@ window.__ModuleLoader__.load({
               focusId: rootId,
               stack: [],
               updatedAt: Date.now(),
-              // 分级：挂到父树下面（下拉框里显示成子级）
-              parentTreeId: t.id,
+              // 分级：挂到内容真正归属的那棵树下面
+              parentTreeId,
               // 镜像：与源树的这个节点双向同步
               mirror: { treeId: t.id, nodeId: rootId },
             })
             next.activeTreeId = treeId
             return treeId
           }, { label: '另存为新工作树', treeId: null })
+          if (depthError) {
+            setError('工作树层级已达上限（' + MAX_TREE_DEPTH + ' 层），不能再往下分了')
+            setTimeout(() => setError(''), 3000)
+            return null
+          }
           if (newTreeId) {
             setSel(rootId)
             setEditing(null)
@@ -2375,6 +2706,16 @@ window.__ModuleLoader__.load({
           event.preventDefault()
           event.stopPropagation()
 
+          // ★ 小三角折叠必须放在「切树」判断之前：
+          //   三角是切树按钮内部的一个 span，如果先走 data-tree 分支，
+          //   点三角就会变成切树，永远折不起来。
+          const caret = el.closest('[data-act="toggleTreeFold"]')
+          if (caret) {
+            const tid = caret.getAttribute('data-id')
+            setTreeFolded((prev) => Object.assign({}, prev, { [tid]: !prev[tid] }))
+            return
+          }
+
           const treeId = item.getAttribute('data-tree')
           if (treeId) {
             setMenu(null)
@@ -2457,15 +2798,6 @@ window.__ModuleLoader__.load({
             if (tid) setTreeParent(tid, pid)
             return
           }
-          if (act === 'toggleTreeFold') {
-            const tid = item.getAttribute('data-id')
-            setMenu((prev) => {
-              const folded = Object.assign({}, (prev && prev.folded) || {})
-              folded[tid] = !folded[tid]
-              return prev ? Object.assign({}, prev, { folded }) : prev
-            })
-            return
-          }
           if (act === 'refreshSessions') {
             setMenu(null)
             void loadSessions()
@@ -2506,7 +2838,18 @@ window.__ModuleLoader__.load({
             return
           }
 
-          const id = menu.id
+          // ★ 节点 id 优先从菜单项自己的 data-id 上读，而不是闭包里的 menu.id。
+          // 原因：切树 / 重开菜单时，click 监听器的 effect 可能还没重跑，
+          // 闭包里的 menu 还是上一个（例如 projects 下拉），menu.id 因此是 undefined，
+          // 会导致「另存为」「删除」这类需要 id 的动作静默失效。
+          const domId = item.getAttribute('data-id')
+          const id = domId || (menu && menu.id) || null
+          if (!id && (act === 'extract' || act === 'delete' || act === 'detach' || act === 'startLink')) {
+            setError('没取到节点 id，请再试一次')
+            setTimeout(() => setError(''), 2000)
+            setMenu(null)
+            return
+          }
           runMenuActionRef.current(act, id)
         }
         // 用 click 阶段捕获：mousedown 已被关闭逻辑用掉
@@ -2529,6 +2872,7 @@ window.__ModuleLoader__.load({
         setTreeParent,
         copySubtree,
         pasteSubtree,
+        setTreeFolded,
       ])
 
       // -------------------------------------------------------- 键盘
@@ -2570,17 +2914,11 @@ window.__ModuleLoader__.load({
             return
           }
 
-          // ★ Escape 必须放在最前面：它的作用不依赖「有没有选中节点」。
-          // （之前放在 `if (!sel) return` 之后，导致全屏时没选中节点就退不出来）
+          // Escape 放在最前面：它的作用不依赖「有没有选中节点」。
           if (event.key === 'Escape') {
             if (menu) {
               event.preventDefault()
               setMenu(null)
-              return
-            }
-            if (expanded) {
-              event.preventDefault()
-              setExpanded(false)
               return
             }
             if (linking) {
@@ -2643,9 +2981,9 @@ window.__ModuleLoader__.load({
           }
         },
         [
-          clip, createChild, createSibling, editing, expanded, menu, pasteSubtree,
+          clip, createChild, createSibling, editing, menu, pasteSubtree,
           removeNode, sel, setFocus, toggleDone, tree, undo, copySubtree,
-          linking, setExpanded, setMenu, setLinking, setSel,
+          linking, setMenu, setLinking, setSel,
         ],
       )
 
@@ -2756,6 +3094,9 @@ window.__ModuleLoader__.load({
           const label = String(node.text || '').trim()
           const folded = Boolean(node.collapsed && node.children.length)
           const linkCount = Array.isArray(node.links) ? node.links.length : 0
+          // ★ 孤节点：完全没有连接 —— 没有父节点、也没有任何子节点。
+          // 语义是「先记下来，还没想好归到哪」。画成红色提醒用户去归类。
+          const isOrphan = !node.parent && (!Array.isArray(node.children) || node.children.length === 0)
           nodes.push(
             h(
               'div',
@@ -2766,12 +3107,14 @@ window.__ModuleLoader__.load({
                   (isSel ? ' sel' : '') +
                   (inSub ? ' sub' : '') +
                   (done ? ' done' : '') +
+                  (isOrphan ? ' orphan' : '') +
                   (isDragging ? ' dragging' : '') +
                   (!label && !isEditing ? ' empty' : ''),
                 style: { left: p.x - p.w / 2, top: p.y - p.h / 2, width: p.w, height: p.h },
-                title:
+                'data-tip':
                   (label || '（空）') +
                   (done ? ' · 已完成' : ' · 未完成') +
+                  (isOrphan ? ' · 还没归类（连到任意节点就不红了）' : '') +
                   (linkCount ? ' · 关联 ' + linkCount + ' 个对话' : '') +
                   (folded ? ' · 已折叠 ' + countDescendants(tree, node.id) + ' 个下级' : ''),
                 onMouseDown: (event) => {
@@ -2970,6 +3313,9 @@ window.__ModuleLoader__.load({
               key: key + '#' + menuRowSeq,
               type: 'button',
               'data-act': key,
+              // ★ 把当前操作的节点 id 挂在每一项上。
+              // 这样点击时能直接从 DOM 取，不依赖闭包里的 menu（见派发处的注释）。
+              'data-id': menuNode && menuNode.id ? menuNode.id : undefined,
               className: 'wt-menu-item' + (danger ? ' danger' : '') + (extraClass || ''),
             },
             attrs || {},
@@ -2982,7 +3328,7 @@ window.__ModuleLoader__.load({
       // 项目下拉：按 parentTreeId 分级显示，像文件管理器一样缩进。
       // 每行可以折叠；右键单行出「重命名 / 删除 / 合并 / 调整层级」。
       const treeRows = doc ? flattenTrees(doc) : []
-      const foldedMap = (menu && menu.folded) || {}
+      const foldedMap = treeFolded
 
       // 有折叠祖先的行不显示
       const visibleTreeRows = (() => {
@@ -3306,7 +3652,7 @@ window.__ModuleLoader__.load({
 
       const panel = h(
         'div',
-        { className: 'wt-root' + (expanded ? ' wt-full' : '') + (linking ? ' wt-linking' : '') },
+        { className: 'wt-root' + (linking ? ' wt-linking' : '') },
         h('style', null, CSS),
         h(
           'div',
@@ -3389,28 +3735,8 @@ window.__ModuleLoader__.load({
             { className: 'wt-btn icon', 'data-tip': '重新自动排版（会覆盖手动摆放）', onClick: relayout },
             '⇉',
           ),
-          h(
-            'button',
-            {
-              className: 'wt-btn icon',
-              'data-tip': expanded ? '退出全屏（Esc）' : '全屏展开（Esc 退出）',
-              onClick: () => setExpanded(!expanded),
-            },
-            expanded ? '⤡' : '⛶',
-          ),
-          // 全屏时给一个明确的「退出全屏」文字按钮 ——
-          // 工具栏那个图标在全屏后可能看不明白，这个有字，一定找得到。
-          expanded
-            ? h(
-                'button',
-                {
-                  className: 'wt-btn primary wt-exit-full',
-                  'data-tip': '退出全屏（Esc）',
-                  onClick: () => setExpanded(false),
-                },
-                '退出全屏',
-              )
-            : null,
+          // 全屏按钮已移除：DSH 右侧栏自带「全屏 / 收起侧边栏」，
+          // 我们再做一份就是重复且容易让人困惑。
         ),
         conflict
           ? h(
@@ -3469,7 +3795,20 @@ window.__ModuleLoader__.load({
               if (event.button === 0 || event.button === 1) startPan(event)
             },
             onDragStart: (event) => event.preventDefault(),
-            onContextMenu: (event) => event.preventDefault(),
+            onContextMenu: (event) => {
+              // 右键空白画布：在鼠标位置新建一个孤立的空白节点。
+              // 这是「先记下来，还没想好归到哪」的入口。
+              event.preventDefault()
+              event.stopPropagation()
+              if (!tree) return
+              const el = canvasRef.current
+              if (!el) return
+              const rect = el.getBoundingClientRect()
+              // 屏幕坐标 → 世界坐标
+              const wx = (event.clientX - rect.left - view.x) / view.k
+              const wy = (event.clientY - rect.top - view.y) / view.k
+              createOrphanNode(wx, wy)
+            },
           },
           phase === 'failed'
             ? h(
@@ -3546,26 +3885,6 @@ window.__ModuleLoader__.load({
                     ),
                     nodes,
                   ),
-          // 全屏时左下角给一条提示，兜底「怎么退出」
-          expanded
-            ? h(
-                'div',
-                { className: 'wt-full-hint' },
-                h('span', null, '全屏模式'),
-                h(
-                  'button',
-                  {
-                    className: 'wt-btn primary',
-                    onMouseDown: (event) => {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      setExpanded(false)
-                    },
-                  },
-                  '退出全屏（Esc）',
-                ),
-              )
-            : null,
         ),
         h(
           'div',

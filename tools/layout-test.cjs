@@ -623,6 +623,121 @@ console.log('\n=== 28. 老的 roots 不一致自动修补 ===')
   check(repairRoots(tree) === false, '再跑一次报告无改动（幂等）')
 }
 
+// ---------------------------------------------------------------- 29. 孤节点内容持续同步
+console.log('\n=== 29. 子树孤节点同步到主树：内容要持续更新（用户报的 bug） ===')
+{
+  function mkPair() {
+    return {
+      trees: [
+        {
+          id: 'MAIN', name: '主树', roots: ['root'], parentTreeId: null, mirror: null,
+          nodes: {
+            root: { id: 'root', parent: null, children: ['sub'], text: '根', done: false, collapsed: false, links: [], x: 400, y: 100, createdAt: 1 },
+            sub: { id: 'sub', parent: 'root', children: [], text: '子树合并', done: false, collapsed: false, links: [], x: 400, y: 200, createdAt: 1 },
+          },
+        },
+        {
+          id: 'MIR', name: '工作树插件', roots: ['sub'], parentTreeId: 'MAIN',
+          mirror: { treeId: 'MAIN', nodeId: 'sub' },
+          nodes: {
+            sub: { id: 'sub', parent: null, children: [], text: '子树合并', done: false, collapsed: false, links: [], x: 60, y: 60, createdAt: 1 },
+          },
+        },
+      ],
+    }
+  }
+
+  // 步骤 1：在子树里新建一个**空**孤节点，同步
+  const doc = mkPair()
+  doc.trees[1].nodes.o1 = {
+    id: 'o1', parent: null, children: [], text: '', done: false, collapsed: false,
+    links: [], x: 60, y: 200, createdAt: 2,
+  }
+  doc.trees[1].roots.push('o1')
+  syncMirrors(doc, 'MIR')
+  check(!!doc.trees[0].nodes.o1, '空孤节点同步到主树了')
+  check(doc.trees[0].nodes.o1.text === '', '主树那边一开始也是空的')
+
+  // ★ 步骤 2：在子树里输入文字，再同步 —— 内容必须传过去
+  doc.trees[1].nodes.o1.text = '测试'
+  syncMirrors(doc, 'MIR')
+  check(doc.trees[0].nodes.o1.text === '测试',
+    '★孤节点内容能持续同步（实得 ' + JSON.stringify(doc.trees[0].nodes.o1.text) + '，之前这里一直是空）')
+
+  // ★ 步骤 3：摆放位置要在主树的镜像根附近，不能偏几百像素
+  const placed = doc.trees[0].nodes.o1
+  const anchor = doc.trees[0].nodes.sub
+  const dist = Math.hypot(placed.x - anchor.x, placed.y - anchor.y)
+  check(dist < 200,
+    '★孤节点摆在主树镜像根附近（距离 ' + Math.round(dist) + 'px，之前错用镜像树坐标会偏到 350+）')
+
+  // 步骤 4：改文字第三次，仍然要同步（持续配对，不是只同步一次）
+  doc.trees[1].nodes.o1.text = '再改一次'
+  syncMirrors(doc, 'MIR')
+  check(doc.trees[0].nodes.o1.text === '再改一次', '第三次修改也同步过去了')
+
+  // 步骤 5：主树里用户自己挪过位置，同步不该覆盖它
+  doc.trees[0].nodes.o1.x = 1111
+  doc.trees[0].nodes.o1.y = 2222
+  doc.trees[1].nodes.o1.text = '第四次'
+  syncMirrors(doc, 'MIR')
+  check(doc.trees[0].nodes.o1.x === 1111 && doc.trees[0].nodes.o1.y === 2222,
+    '主树里自己的摆放不被同步覆盖（坐标不同步）')
+}
+
+// ---------------------------------------------------------------- 30. 断开 ≠ 删除
+console.log('\n=== 30. 「断开连线」和「删除节点」要区分开（用户报的 bug） ===')
+{
+  function mkLinked() {
+    // 主树：root -> sub(镜像根) -> child(测试)
+    // 镜像树：sub 是根，child 是它的子节点
+    return {
+      trees: [
+        {
+          id: 'MAIN', name: '主树', roots: ['root'], parentTreeId: null, mirror: null,
+          nodes: {
+            root: { id: 'root', parent: null, children: ['sub'], text: '根', done: false, collapsed: false, links: [], x: 400, y: 100, createdAt: 1 },
+            sub: { id: 'sub', parent: 'root', children: ['child'], text: '子树合并', done: false, collapsed: false, links: [], x: 400, y: 200, createdAt: 1 },
+            child: { id: 'child', parent: 'sub', children: [], text: '测试', done: false, collapsed: false, links: [], x: 400, y: 250, createdAt: 2 },
+          },
+        },
+        {
+          id: 'MIR', name: '工作树插件', roots: ['sub'], parentTreeId: 'MAIN',
+          mirror: { treeId: 'MAIN', nodeId: 'sub' },
+          nodes: {
+            sub: { id: 'sub', parent: null, children: ['child'], text: '子树合并', done: false, collapsed: false, links: [], x: 60, y: 60, createdAt: 1 },
+            child: { id: 'child', parent: 'sub', children: [], text: '测试', done: false, collapsed: false, links: [], x: 60, y: 140, createdAt: 2 },
+          },
+        },
+      ],
+    }
+  }
+
+  // 情况 A：主树里「断开连线」—— 节点对象还在，只是不作为子树的孩子
+  const docA = mkLinked()
+  const subA = docA.trees[0].nodes.sub
+  subA.children = []
+  docA.trees[0].nodes.child.parent = null
+  docA.trees[0].roots.push('child')
+  syncMirrors(docA, 'MAIN')
+  check(!!docA.trees[1].nodes.child,
+    '★主树里断开连线后，镜像树里的节点还在（之前被当成「多余」删掉了）')
+  if (docA.trees[1].nodes.child) {
+    check(docA.trees[1].nodes.child.parent === null, '断开后它变成独立节点（parent 为空）')
+    check(docA.trees[1].nodes.child.text === '测试', '内容没丢')
+    check(docA.trees[1].roots.indexOf('child') !== -1, '被补进了 roots，所以还能看见')
+  }
+
+  // 情况 B：主树里「删除节点」—— 节点对象彻底没了
+  const docB = mkLinked()
+  const subB = docB.trees[0].nodes.sub
+  subB.children = []
+  delete docB.trees[0].nodes.child
+  syncMirrors(docB, 'MAIN')
+  check(!docB.trees[1].nodes.child,
+    '主树里真正删除节点时，镜像树里的也跟着删掉了')
+}
+
 console.log('bounds', b)
 console.log('')
 console.log(fail === 0 ? 'ALL CHECKS PASSED' : fail + ' CHECK(S) FAILED')

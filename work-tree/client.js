@@ -519,17 +519,39 @@ window.__ModuleLoader__.load({
     /**
      * 把源树里以 rootId 为根的子树灌进目标树（覆盖目标树里的同名区域）。
      * 目标树里已有同 id 节点时保留其坐标和折叠状态，只更新内容。
+     *
+     * ★ 关于「目标里多出来、源子树里没有」的节点，分两种情况处理：
+     *
+     *   - **源树里这个节点对象已经不存在了** → 真·删除，目标里也删掉。
+     *   - **源树里节点还在，只是不在这个子树里了** → 只是断开父子关系，
+     *     目标里保留数据、降级成独立根。
+     *
+     *   为什么必须区分：
+     *   用户在镜像树里把一个节点从子树上「断开连线」时，主树那边只是少了
+     *   一条父子边，节点本身应该留下（断开 ≠ 删除）。如果一律删掉，
+     *   用户在主树里执行「断开」会把节点整个抹掉 —— 数据不该这么丢。
+     *   反之真正执行「删除节点」时，节点对象会被删掉，这时才应该跟着删。
      */
     function pourSubtreeInto(sourceTree, rootId, targetTree, rootParentId) {
       const wanted = collectSubtree(sourceTree, rootId, [])
       const oldIds = collectSubtree(targetTree, rootId, [])
       const wantedSet = new Set(wanted)
-      // 1. 目标里多出来的（源已删除）清掉
+      // 1. 目标里多出来的（源子树里没有这个位置了）
       for (const id of oldIds) {
         if (id === rootId) continue
-        if (!wantedSet.has(id)) {
-          unlinkFromParent(targetTree, id)
+        if (wantedSet.has(id)) continue
+        const stillExistsInSource = Boolean(sourceTree.nodes[id])
+        // 先摘掉父子关系
+        unlinkFromParent(targetTree, id)
+        if (!stillExistsInSource) {
+          // 源里真的删了 → 跟着删
           delete targetTree.nodes[id]
+          const rx = targetTree.roots.indexOf(id)
+          if (rx !== -1) targetTree.roots.splice(rx, 1)
+        } else if (targetTree.nodes[id]) {
+          // 源里还在，只是断开 → 保留数据，降级成独立根
+          targetTree.nodes[id].parent = null
+          if (targetTree.roots.indexOf(id) === -1) targetTree.roots.push(id)
         }
       }
       // 2. 源里有的，逐个写进目标
@@ -548,6 +570,9 @@ window.__ModuleLoader__.load({
         dst.parent = id === rootId ? rootParentId : src.parent
         dst.children = Array.isArray(src.children) ? src.children.slice() : []
         targetTree.nodes[id] = dst
+        // 它现在挂在子树里了，就不该还留在 roots 里
+        const rx = targetTree.roots.indexOf(id)
+        if (rx !== -1) targetTree.roots.splice(rx, 1)
       }
       placeNewNodes(targetTree)
     }
@@ -555,12 +580,8 @@ window.__ModuleLoader__.load({
     /**
      * 双向同步所有镜像对。changedTreeId 是「刚被改动的那棵树」。
      * 返回是否发生了同步（供 commit 决定要不要继续）。
-     */
-    /**
-     * 双向同步所有镜像对。changedTreeId 是「刚被改动的那棵树」。
-     * 返回是否发生了同步（供 commit 决定要不要继续）。
      *
-     * ★ 孤节点的特殊规则（用户明确要求）：
+     * ★ 孤节点的特殊规则（用户明确要求的不对称同步）：
      *
      *   - **主树里新建的孤节点 → 不同步到子树。**
      *     理由：主树是全集，主树里冒出个还没归类的想法，不该污染子树的视野。
@@ -572,6 +593,12 @@ window.__ModuleLoader__.load({
      *   实现方式：pourSubtreeInto 只灌「源树里 rootId 这棵子树」的内容，
      *   孤节点不在子树里（它没有父），所以本来就不会被带过去。
      *   这里额外做一次「从镜像树捞孤节点补进源树」。
+     *
+     *   ★★ 关键：孤节点的同步必须是**持续双向**的，不能只在第一次建出来。
+     *   之前的写法是 `if (sourceTree.nodes[node.id]) continue` ——
+     *   一旦主树里有了这个 id 就再也不更新，于是主树那个节点永远停在
+     *   「第一次同步时的内容」（通常是空文本），用户在子树里输入的文字传不过去。
+     *   这是用户报告的「内容消失」bug 的根因。
      */
     function syncMirrors(doc, changedTreeId) {
       if (!doc || !Array.isArray(doc.trees) || !changedTreeId) return false
@@ -599,12 +626,18 @@ window.__ModuleLoader__.load({
 
         if (fromSource) {
           // 源 → 镜像：整棵镜像树就是这个子树
+          // removeMissing=false：主树里「断开」的节点，在镜像树里要保留成孤节点，
+          // 而不是被删掉（断开连线 ≠ 删除数据）。
           pourSubtreeInto(sourceTree, rootId, mirrorTree, null)
-          mirrorTree.roots = [rootId]
+          // 镜像树的根永远是镜像根；其它曾经挂在子树里、现在被断开保留的节点
+          // 会由 pourSubtreeInto 自己补进 roots
+          if (mirrorTree.roots.indexOf(rootId) === -1) mirrorTree.roots.unshift(rootId)
+          repairRoots(mirrorTree)
           // 注意：源树的孤节点不在 rootId 子树里，所以自动被排除，符合要求。
         } else {
           // 镜像 → 源：把镜像树的内容灌回源里那个位置
           const rootParent = sourceTree.nodes[rootId].parent
+          // 同理 removeMissing=false：镜像树里断开的节点，在主树里保留成孤节点
           pourSubtreeInto(mirrorTree, rootId, sourceTree, rootParent)
           // 源树必须有这个根
           if (sourceTree.roots.indexOf(rootId) === -1 && !rootParent) {
@@ -614,26 +647,43 @@ window.__ModuleLoader__.load({
           if (!sourceTree.roots.length) sourceTree.roots = [rootId]
           sourceTree.roots = sourceTree.roots.filter((r, i, arr) => arr.indexOf(r) === i)
 
-          // ★ 额外：把镜像树里的孤节点补进源树，摆在镜像根附近
-          const mirrorRoot = mirrorTree.nodes[rootId]
+          // ★ 镜像树里的孤节点 → 主树，按 id 配对持续同步内容与位置。
+          //
+          // ★★ 锚点必须用**源树（主树）里对应的那个节点**，不能用镜像树里的。
+          //    两棵树的坐标系是各自独立的一套，拿镜像树的坐标去主树里找位置，
+          //    算出来的落点会跑偏几百像素（踩过这个坑）。
+          const anchorInSource = sourceTree.nodes[rootId]
           for (const node of Object.values(mirrorTree.nodes)) {
             if (!isOrphanNode(mirrorTree, node)) continue
             if (node.id === rootId) continue
-            if (sourceTree.nodes[node.id]) continue // 已经有了
+            const existing = sourceTree.nodes[node.id]
+            if (existing) {
+              // ★ 已有同一个节点：更新内容（这才是「文字传不过去」的修复点）
+              copyNodeContent(existing, node)
+              existing.parent = null
+              if (!Array.isArray(existing.children)) existing.children = []
+              // 坐标不覆盖 —— 用户在主树里可能自己挪过位置
+              if (sourceTree.roots.indexOf(node.id) === -1) sourceTree.roots.push(node.id)
+              touched = true
+              continue
+            }
+            // 主树里还没有：建一个，摆在「主树里镜像根」附近
             const copy = clone(node)
             copy.parent = null
             copy.children = []
+            copy.collapsed = false
             copy._newPos = true
             sourceTree.nodes[node.id] = copy
             if (sourceTree.roots.indexOf(node.id) === -1) sourceTree.roots.push(node.id)
-            // 摆在镜像根（也就是源树里对应那个节点）附近
-            const spot = findFreeSpot(sourceTree, copy, mirrorRoot, null)
+            const spot = findFreeSpot(sourceTree, copy, anchorInSource, null)
             copy.x = spot.x
             copy.y = spot.y
             delete copy._newPos
             touched = true
           }
         }
+        repairRoots(mirrorTree)
+        repairRoots(sourceTree)
         touched = true
       }
       return touched

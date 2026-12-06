@@ -605,6 +605,104 @@ window.__ModuleLoader__.load({
       return { minX, maxX, minY, maxY }
     }
 
+    // ------------------------------------------------------------ 自绘 tooltip
+    //
+    // 为什么不用原生 title：
+    // 原生 title 的提示框由浏览器绘制在窗口最上层，和我们的固定定位层
+    // （全屏面板 z-index、菜单 z-index:10000）会打架，表现为
+    // 「先闪出一个黑色空框，文字要等下一次 hover 才出来」。
+    // 这是浏览器合成层的竞态，改 CSS 治不好，只能自己画。
+    //
+    // 用法：给元素加 data-tip="文本"，自动显示；不用改 onClick 等任何逻辑。
+
+    const TIP_ATTR = 'data-tip'
+    let tipEl = null
+
+    function ensureTipEl() {
+      if (tipEl && tipEl.isConnected) return tipEl
+      tipEl = document.createElement('div')
+      tipEl.className = 'wt-tip'
+      tipEl.setAttribute('role', 'tooltip')
+      document.body.appendChild(tipEl)
+      return tipEl
+    }
+
+    function showTip(target) {
+      const text = target.getAttribute(TIP_ATTR)
+      if (!text) return
+      const el = ensureTipEl()
+      el.textContent = text
+      // 必须用 visibility 而不是 display 来做「先测量再定位」：
+      // display:none → block 的同一帧里 offsetWidth 可能还是 0（布局未刷新），
+      // 会导致提示框定位在 (-9999,-9999) 并且尺寸为 0。
+      el.style.visibility = 'hidden'
+      el.style.display = 'block'
+      el.style.left = '0px'
+      el.style.top = '0px'
+      const tw = el.offsetWidth
+      const th = el.offsetHeight
+      const rect = target.getBoundingClientRect()
+      let left = rect.left + rect.width / 2 - tw / 2
+      let top = rect.bottom + 7
+      // 贴边时往回收，别跑出屏幕
+      const vw = window.innerWidth || 800
+      const vh = window.innerHeight || 600
+      if (left < 6) left = 6
+      if (left + tw > vw - 6) left = vw - 6 - tw
+      // 下方放不下就翻到上方
+      if (top + th > vh - 6) top = rect.top - th - 7
+      if (top < 6) top = 6
+      el.style.left = Math.round(left) + 'px'
+      el.style.top = Math.round(top) + 'px'
+      el.style.visibility = 'visible'
+    }
+
+    function hideTip() {
+      if (tipEl && tipEl.isConnected) {
+        tipEl.style.display = 'none'
+        tipEl.style.visibility = 'hidden'
+      }
+      tipEl = null
+    }
+
+    /**
+     * 全局接管提示：用事件委托，任何带 data-tip 的元素都能用。
+     * 只挂一次（模块级），不随组件重渲染重复注册。
+     */
+    function installTipDelegation() {
+      if (installTipDelegation.done) return
+      installTipDelegation.done = true
+      let timer = null
+      const onOver = (event) => {
+        const target = event.target
+        if (!target || typeof target.closest !== 'function') return
+        const el = target.closest('[' + TIP_ATTR + ']')
+        if (!el) return
+        if (timer) clearTimeout(timer)
+        // 稍微延迟，避免快速划过时闪个不停
+        timer = setTimeout(() => showTip(el), 380)
+      }
+      const onOut = (event) => {
+        const target = event.target
+        if (!target || typeof target.closest !== 'function') return
+        if (!target.closest('[' + TIP_ATTR + ']')) return
+        if (timer) clearTimeout(timer)
+        timer = null
+        hideTip()
+      }
+      const onDown = () => {
+        if (timer) clearTimeout(timer)
+        timer = null
+        hideTip()
+      }
+      const onScroll = () => hideTip()
+      document.addEventListener('mouseover', onOver, true)
+      document.addEventListener('mouseout', onOut, true)
+      document.addEventListener('mousedown', onDown, true)
+      document.addEventListener('wheel', onScroll, true)
+      window.addEventListener('blur', onDown)
+    }
+
     /** 聊天气泡图标：用来表示「这个节点关联了一段对话」。 */
     function ChatGlyph({ size }) {
       const s = size || 13
@@ -775,8 +873,29 @@ window.__ModuleLoader__.load({
       '  --wt-canvas:color-mix(in srgb, #7c8496 7%, var(--wt-bg));',
       '  --wt-dot:color-mix(in srgb, #7c8496 26%, transparent);',
       '  font-size:13px}',
-      '.wt-root.wt-full{position:fixed;inset:0;z-index:9999;background:var(--wt-bg);',
+      /* 全屏：只盖住主内容区，不盖住宿主的顶部栏和左侧栏 ——
+         这样即使想不起 Esc，也能点侧栏切走 / 点会话列表。 */
+      '.wt-root.wt-full{position:fixed;inset:0;z-index:600;background:var(--wt-bg);',
       '  box-shadow:0 0 0 1px var(--wt-line)}',
+      /* 退出全屏按钮：醒目的文字按钮，避免"找不到怎么退" */
+      '.wt-exit-full{font-size:11.5px;padding:0 9px}',
+      /* 画布左下角的"退出全屏"提示，兜底用 */
+      '.wt-full-hint{position:absolute;left:10px;bottom:10px;z-index:7;',
+      '  display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:7px;',
+      '  font-size:11px;color:var(--wt-fg);pointer-events:auto;',
+      '  background:color-mix(in srgb,var(--wt-panel) 92%,transparent);',
+      '  border:1px solid var(--wt-line);box-shadow:0 3px 12px rgba(0,0,0,.35)}',
+      '.wt-full-hint button{cursor:pointer}',
+      /* 自绘 tooltip：和原生 title 说再见。
+         ★ 它挂在 document.body 上（不在 .wt-root 里），所以这里必须
+           自己写死颜色 —— var(--wt-panel) 在这里取不到值，
+           会退化成透明背景（菜单踩过同一个坑）。 */
+      '.wt-tip{position:fixed;z-index:10001;display:none;max-width:260px;',
+      '  padding:5px 9px;border-radius:6px;font-size:11.5px;line-height:1.5;',
+      '  color:#e6e6e9;background:#2b2c31;',
+      '  border:1px solid rgba(255,255,255,.16);',
+      '  box-shadow:0 6px 20px rgba(0,0,0,.55);pointer-events:none;',
+      '  white-space:pre-wrap;word-break:break-word}',
       '.wt-top{display:flex;align-items:center;gap:5px;padding:7px 8px;',
       '  border-bottom:1px solid var(--wt-line);flex:none}',
       '.wt-proj{height:24px;min-width:0;flex:1;border:1px solid var(--wt-line);border-radius:6px;',
@@ -809,6 +928,34 @@ window.__ModuleLoader__.load({
       '.wt-edge{fill:none;stroke:color-mix(in srgb,var(--wt-dim) 55%,transparent);',
       '  stroke-width:1.4}',
       '.wt-edge.onpath{stroke:var(--wt-blue);stroke-width:2}',
+      /* 连线上的断开按钮：靠 hover 热区带出来，不直接常显，避免误点 */
+      '.wt-edge-cut{position:absolute;width:18px;height:18px;border-radius:50%;',
+      '  display:flex;align-items:center;justify-content:center;',
+      '  font-size:12px;line-height:1;cursor:pointer;z-index:7;',
+      '  color:var(--wt-danger);background:var(--wt-panel);',
+      '  border:1px solid color-mix(in srgb,var(--wt-danger) 50%,transparent);',
+      '  box-shadow:0 2px 8px rgba(0,0,0,.35);pointer-events:none;',
+      '  opacity:0;transform:scale(.7);transition:opacity .12s,transform .12s}',
+      '.wt-edge-cut.show{opacity:1;transform:scale(1);pointer-events:auto}',
+      '.wt-edge-cut:hover{background:var(--wt-danger);color:#fff}',
+      /* 连线的悬停热区：透明、够大，让鼠标容易靠近 */
+      '.wt-edge-hit{position:absolute;width:44px;height:44px;border-radius:50%;',
+      '  z-index:6;pointer-events:auto}',
+      /* 节点上方的「改父节点」按钮 */
+      '.wt-reparent{position:absolute;left:50%;top:-9px;transform:translateX(-50%) scale(.85);',
+      '  width:17px;height:17px;border-radius:50%;cursor:pointer;z-index:6;opacity:0;',
+      '  border:1px solid color-mix(in srgb,var(--wt-blue) 50%,transparent);',
+      '  background:var(--wt-panel);color:var(--wt-blue);font-size:10px;line-height:15px;',
+      '  text-align:center;pointer-events:auto;transition:opacity .1s,transform .1s;',
+      '  display:flex;align-items:center;justify-content:center;font-weight:700}',
+      '.wt-node:hover .wt-reparent{opacity:1;transform:translateX(-50%) scale(1)}',
+      '.wt-reparent:hover{background:var(--wt-blue);color:#fff}',
+      /* 连线模式：按钮常显 + 节点加虚线轮廓，提示「现在点谁就是挂到谁下面」 */
+      '.wt-reparent.active{opacity:1;transform:translateX(-50%) scale(1);',
+      '  background:var(--wt-blue);color:#fff}',
+      '.wt-root.wt-linking .wt-node{outline:1px dashed color-mix(in srgb,var(--wt-blue) 55%,transparent);',
+      '  outline-offset:3px;cursor:crosshair}',
+      '.wt-root.wt-linking .wt-canvas{cursor:crosshair}',
       '.wt-node{position:absolute;box-sizing:border-box;display:flex;align-items:center;',
       '  padding:7px 10px;border-radius:9px;cursor:pointer;user-select:none;pointer-events:auto;',
       '  border:1px solid color-mix(in srgb,var(--wt-blue) 34%,transparent);',
@@ -956,28 +1103,199 @@ window.__ModuleLoader__.load({
       '  background:color-mix(in srgb,var(--wt-blue) 8%,transparent)}',
     ].join('\n')
 
+    // ------------------------------------------------------------ 全局单例 store
+    //
+    // ★ 为什么要这个东西：
+    // 右侧栏面板是 per-session 的 —— 每个对话各挂一个组件实例。
+    // 如果每个实例自己 fetch、自己存 rev、自己保存，就会出现：
+    //   对话 A 打开面板 → 载入 doc，rev=5
+    //   对话 B 打开面板 → 也载入 doc，rev=5
+    //   B 里改了一下 → POST rev=5 → 服务器 rev=6
+    //   A 里再改 → POST rev=5 → 409 冲突 →「另一处改过，本次没保存」
+    // 但用户从头到尾只想要一份工作树。
+    //
+    // 所以 doc / rev / 保存 / 撤销栈 / 剪贴板 / 全屏，全部提到模块级，
+    // 所有实例共享同一份；组件只是这个 store 的订阅者。
+
+    const STORE = {
+      doc: null,
+      rev: 0,
+      phase: 'loading',
+      error: '',
+      conflict: false,
+      saving: false,
+      undo: [],
+      clip: null,
+      expanded: false,
+      // 载入进行中标记，避免多个实例同时 load
+      loading: null,
+      listeners: new Set(),
+      saveTimer: null,
+      refCount: 0,
+    }
+
+    function emitStore() {
+      for (const fn of Array.from(STORE.listeners)) {
+        try {
+          fn()
+        } catch (err) {
+          console.warn('[dsh-work-tree] store listener 出错:', err)
+        }
+      }
+    }
+
+    function setStore(patch) {
+      Object.assign(STORE, patch)
+      emitStore()
+    }
+
+    function subscribeStore(fn) {
+      STORE.listeners.add(fn)
+      return () => STORE.listeners.delete(fn)
+    }
+
+    /** 把 rev 对齐到最新，但不覆盖本地已有坐标（避免另一个面板刚载入就抹掉你的摆放）。 */
+    async function storeLoad() {
+      if (STORE.loading) return STORE.loading
+      STORE.loading = (async () => {
+        setStore({ phase: 'loading' })
+        try {
+          const res = await fetch(API, { cache: 'no-store' })
+          if (!res.ok) throw new Error('HTTP ' + res.status)
+          const payload = await res.json()
+          const incoming = payload.doc
+          let migrated = false
+          if (incoming && Array.isArray(incoming.trees)) {
+            for (const t of incoming.trees) migrated = ensurePositions(t) || migrated
+            migrated = rebuildMirrors(incoming) || migrated
+          }
+          STORE.rev = payload.rev || 0
+          setStore({
+            doc: incoming,
+            phase: 'ready',
+            error: '',
+            conflict: false,
+          })
+          if (migrated) storeScheduleSave()
+          return incoming
+        } catch (err) {
+          setStore({ phase: 'failed', error: String((err && err.message) || err) })
+          return null
+        } finally {
+          STORE.loading = null
+        }
+      })()
+      return STORE.loading
+    }
+
+    function storeScheduleSave() {
+      if (STORE.saveTimer) clearTimeout(STORE.saveTimer)
+      STORE.saveTimer = setTimeout(() => void storePersist(), 350)
+    }
+
+    async function storePersist() {
+      const current = STORE.doc
+      if (!current) return
+      setStore({ saving: true })
+      try {
+        const res = await fetch(API, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ rev: STORE.rev, doc: current }),
+        })
+        if (res.status === 409) {
+          // 409 只可能来自「另一个窗口/标签页也开着同一份数据」，
+          // 同一窗口内不同对话现在共享 store，不会再撞。
+          setStore({ conflict: true, saving: false })
+          return
+        }
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}))
+          throw new Error(payload.error || 'HTTP ' + res.status)
+        }
+        const payload = await res.json()
+        STORE.rev = payload.rev
+        setStore({ error: '' })
+      } catch (err) {
+        setStore({ error: '保存失败：' + String((err && err.message) || err) })
+      } finally {
+        setStore({ saving: false })
+      }
+    }
+
+    /** 所有改动都走这里 —— 不管哪个对话打开的面板，改的都是同一份。 */
+    function storeCommit(mutator, options) {
+      const prev = STORE.doc
+      if (!prev) return null
+      const next = clone(prev)
+      const result = mutator(next)
+      if (!options || options.sync !== false) {
+        try {
+          const changedTreeId = (options && options.treeId) || next.activeTreeId
+          syncMirrors(next, changedTreeId)
+        } catch (err) {
+          setStore({ error: '同步失败：' + String((err && err.message) || err) })
+        }
+      }
+      if (!options || options.undo !== false) {
+        STORE.undo.push({ doc: prev, label: (options && options.label) || '操作' })
+        if (STORE.undo.length > 60) STORE.undo.shift()
+      }
+      STORE.doc = next
+      setStore({ doc: next })
+      storeScheduleSave()
+      return result
+    }
+
+    function storeUndo() {
+      const entry = STORE.undo.pop()
+      if (!entry) {
+        setStore({ error: '没有可撤销的操作了' })
+        setTimeout(() => {
+          if (STORE.error === '没有可撤销的操作了') setStore({ error: '' })
+        }, 1500)
+        return
+      }
+      const prev = entry && entry.doc ? entry.doc : entry
+      STORE.doc = prev
+      setStore({ doc: prev, error: '已撤销：' + ((entry && entry.label) || '上一步操作') })
+      storeScheduleSave()
+      setTimeout(() => {
+        if (String(STORE.error).indexOf('已撤销：') === 0) setStore({ error: '' })
+      }, 1500)
+    }
+
     // ------------------------------------------------------------ 面板主体
 
     function WorkTreeBody() {
-      const [doc, setDoc] = useState(null)
-      const [phase, setPhase] = useState('loading')
-      const [error, setError] = useState('')
+      // 只保留「纯 UI、每个对话可以各自独立」的状态：
+      // 选中、编辑、视图（缩放平移）、hover、菜单。
+      // doc / rev / 撤销 / 剪贴板 / 全屏 都在 STORE 里共享。
+      const [, forceRender] = useState(0)
       const [sel, setSel] = useState(null)
       const [editing, setEditing] = useState(null)
-      const [conflict, setConflict] = useState(false)
-      const [saving, setSaving] = useState(false)
       const [renaming, setRenaming] = useState(false)
       const [view, setView] = useState({ x: 20, y: 20, k: 1 })
       const [panning, setPanning] = useState(false)
-      const [expanded, setExpanded] = useState(false)
       const [drag, setDrag] = useState(null)
       const [menu, setMenu] = useState(null)
-      const [undoDepth, setUndoDepth] = useState(0)
-      const [clip, setClip] = useState(null)
+      const [hoverEdge, setHoverEdge] = useState(null)
+      const [linking, setLinking] = useState(null)
 
-      const docRef = useRef(null)
-      const revRef = useRef(0)
-      const undoRef = useRef([])
+      const doc = STORE.doc
+      const phase = STORE.phase
+      const error = STORE.error
+      const conflict = STORE.conflict
+      const saving = STORE.saving
+      const expanded = STORE.expanded
+      const clip = STORE.clip
+      const undoDepth = STORE.undo.length
+
+      const setClip = useCallback((value) => setStore({ clip: value }), [])
+      const setExpanded = useCallback((value) => setStore({ expanded: value }), [])
+      const setError = useCallback((value) => setStore({ error: value }), [])
+      const setPhase = useCallback((value) => setStore({ phase: value }), [])
+
       const saveTimer = useRef(null)
       const canvasRef = useRef(null)
       const fitRef = useRef(null)
@@ -989,9 +1307,13 @@ window.__ModuleLoader__.load({
       const menuRef = useRef(null)
       const runMenuActionRef = useRef(null)
 
+      // 订阅全局 store：任何实例改了，所有实例都重渲染
       useEffect(() => {
-        docRef.current = doc
-      }, [doc])
+        const off = subscribeStore(() => forceRender((n) => n + 1))
+        return () => {
+          off()
+        }
+      }, [])
 
       useEffect(() => {
         menuRef.current = menu
@@ -1000,128 +1322,29 @@ window.__ModuleLoader__.load({
       const tree = getTree(doc)
 
       // -------------------------------------------------------- 载入 / 保存
+      // 全部转调模块级 store，保证不同对话里的面板看到的是同一份数据。
 
-      const persist = useCallback(async () => {
-        const current = docRef.current
-        if (!current) return
-        setSaving(true)
-        try {
-          const res = await fetch(API, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ rev: revRef.current, doc: current }),
-          })
-          if (res.status === 409) {
-            setConflict(true)
-            setSaving(false)
-            return
-          }
-          if (!res.ok) {
-            const payload = await res.json().catch(() => ({}))
-            throw new Error(payload.error || 'HTTP ' + res.status)
-          }
-          const payload = await res.json()
-          revRef.current = payload.rev
-          setError('')
-        } catch (err) {
-          setError('保存失败：' + String((err && err.message) || err))
-        } finally {
-          setSaving(false)
-        }
-      }, [])
-
-      const scheduleSave = useCallback(() => {
-        if (saveTimer.current) clearTimeout(saveTimer.current)
-        saveTimer.current = setTimeout(() => void persist(), 350)
-      }, [persist])
-
-      const commit = useCallback(
-        (mutator, options) => {
-          const prev = docRef.current
-          if (!prev) return null
-          const next = clone(prev)
-          const result = mutator(next)
-          // 改动落盘前先跑一遍镜像同步：把这一侧的改动推给所有参照它的树。
-          // 同步是「派生的」，不进撤销栈（撤销一次就应该整体回退）。
-          if (!options || options.sync !== false) {
-            try {
-              const changedTreeId = (options && options.treeId) || next.activeTreeId
-              syncMirrors(next, changedTreeId)
-            } catch (err) {
-              setError('同步失败：' + String((err && err.message) || err))
-            }
-          }
-          if (!options || options.undo !== false) {
-            undoRef.current.push({ doc: prev, label: (options && options.label) || '操作' })
-            if (undoRef.current.length > 60) undoRef.current.shift()
-            setUndoDepth(undoRef.current.length)
-          }
-          docRef.current = next
-          setDoc(next)
-          scheduleSave()
-          return result
-        },
-        [scheduleSave],
-      )
-
+      const persist = useCallback(async () => storePersist(), [])
+      const scheduleSave = useCallback(() => storeScheduleSave(), [])
+      const commit = useCallback((mutator, options) => storeCommit(mutator, options), [])
       const load = useCallback(async () => {
-        setPhase('loading')
-        try {
-          const res = await fetch(API, { cache: 'no-store' })
-          if (!res.ok) throw new Error('HTTP ' + res.status)
-          const payload = await res.json()
-          revRef.current = payload.rev || 0
-
-          // 老数据迁移：补坐标；把「纯拷贝分出去的老树」重建成镜像
-          const incoming = payload.doc
-          let migrated = false
-          if (incoming && Array.isArray(incoming.trees)) {
-            for (const t of incoming.trees) migrated = ensurePositions(t) || migrated
-            migrated = rebuildMirrors(incoming) || migrated
-          }
-
-          docRef.current = incoming
-          setDoc(incoming)
-          setPhase('ready')
-          setError('')
-          setConflict(false)
-          const first = getTree(incoming)
-          setSel((current) => current || (first && first.focusId) || null)
-          if (migrated) scheduleSave()
-        } catch (err) {
-          setPhase('failed')
-          setError(String((err && err.message) || err))
-        }
-      }, [scheduleSave])
+        const incoming = await storeLoad()
+        const first = getTree(incoming)
+        setSel((current) => current || (first && first.focusId) || null)
+      }, [])
+      const undo = useCallback(() => {
+        storeUndo()
+        const t = getTree(STORE.doc)
+        setSel(t && t.focusId && t.nodes[t.focusId] ? t.focusId : null)
+        setEditing(null)
+      }, [])
 
       useEffect(() => {
         void load()
         return () => {
-          if (saveTimer.current) clearTimeout(saveTimer.current)
           if (clickTimer.current) clearTimeout(clickTimer.current)
         }
       }, [load])
-
-      const undo = useCallback(() => {
-        const entry = undoRef.current.pop()
-        if (!entry) {
-          setError('没有可撤销的操作了')
-          setTimeout(() => setError(''), 1500)
-          return
-        }
-        // 兼容旧结构（直接存 doc）和新结构（{doc,label}）
-        const prev = entry && entry.doc ? entry.doc : entry
-        docRef.current = prev
-        setDoc(prev)
-        setUndoDepth(undoRef.current.length)
-        // 撤销后当前树可能已经不存在了
-        const t = getTree(prev)
-        setSel(t && t.focusId && t.nodes[t.focusId] ? t.focusId : null)
-        setEditing(null)
-        scheduleSave()
-        setError('已撤销：' + ((entry && entry.label) || '上一步操作'))
-        setTimeout(() => setError(''), 1500)
-      }, [scheduleSave])
 
       // -------------------------------------------------------- 视图
 
@@ -1131,7 +1354,7 @@ window.__ModuleLoader__.load({
         const width = el.clientWidth
         const height = el.clientHeight
         if (!width || !height) return
-        const t = getTree(docRef.current)
+        const t = getTree(STORE.doc)
         // 折叠起来的节点不参与取景，否则画面会被看不见的东西撑开。
         const b = boundsOf(t, hiddenSet(t))
         const bw = Math.max(b.maxX - b.minX, 1)
@@ -1224,7 +1447,7 @@ window.__ModuleLoader__.load({
       const beginDrag = useCallback(
         (event, node) => {
           if (event.button !== 0) return
-          const t = getTree(docRef.current)
+          const t = getTree(STORE.doc)
           if (!t) return
           const ids = collectSubtree(t, node.id, [])
           const base = new Map()
@@ -1305,7 +1528,7 @@ window.__ModuleLoader__.load({
       const setFocus = useCallback(
         (id) => {
           setSel(id)
-          if (!docRef.current) return
+          if (!STORE.doc) return
           commit((next) => {
             const t = getTree(next)
             if (t && t.nodes[id]) t.focusId = id
@@ -1457,7 +1680,7 @@ window.__ModuleLoader__.load({
               t.focusId = t.focusId && t.nodes[t.focusId] ? t.focusId : t.roots[0] || null
             }
           }, { undo: false })
-          const t = docRef.current ? getTree(docRef.current) : null
+          const t = STORE.doc ? getTree(STORE.doc) : null
           setSel(t ? t.focusId : null)
           setEditing(null)
           fittedFor.current = null
@@ -1524,7 +1747,7 @@ window.__ModuleLoader__.load({
               next.activeTreeId = first ? first.id : null
             }
           }, { label: '删除工作树' })
-          const t = docRef.current ? getTree(docRef.current) : null
+          const t = STORE.doc ? getTree(STORE.doc) : null
           setSel(t ? t.focusId || t.roots[0] || null : null)
           setEditing(null)
           fittedFor.current = null
@@ -1683,6 +1906,70 @@ window.__ModuleLoader__.load({
             return id
           }, { label: '从主树分离' })
           setSel(nextSel)
+        },
+        [commit],
+      )
+
+      /**
+       * 断开某条父子连线：把 childId 从 parentId 下面摘出来，变成独立根。
+       * 只断这一个孩子，parentId 的其它孩子不受影响。
+       */
+      const cutEdge = useCallback(
+        (parentId, childId) => {
+          commit((next) => {
+            const t = getTree(next)
+            if (!t || !t.nodes[parentId] || !t.nodes[childId]) return
+            const parent = t.nodes[parentId]
+            const child = t.nodes[childId]
+            if (child.parent !== parentId) return
+            const ix = parent.children.indexOf(childId)
+            if (ix >= 0) parent.children.splice(ix, 1)
+            child.parent = null
+            if (t.roots.indexOf(childId) === -1) t.roots.push(childId)
+            t.updatedAt = Date.now()
+          }, { label: '断开父子关系' })
+          setError('已断开，这个节点现在是顶层节点')
+          setTimeout(() => setError(''), 1800)
+        },
+        [commit],
+      )
+
+      /**
+       * 改父节点：把 nodeId 挂到 newParentId 下面。
+       * 会先把它从旧父那里摘掉，并且拒绝成环（不能挂到自己的后代下面）。
+       */
+      const reparent = useCallback(
+        (nodeId, newParentId) => {
+          if (!nodeId || !newParentId || nodeId === newParentId) return false
+          let ok = false
+          commit((next) => {
+            const t = getTree(next)
+            if (!t || !t.nodes[nodeId] || !t.nodes[newParentId]) return
+            // 不能挂到自己的子孙下面，否则关系成环
+            const sub = collectSubtree(t, nodeId, [])
+            if (sub.indexOf(newParentId) !== -1) {
+              setError('不能挂到它自己的下级里')
+              setTimeout(() => setError(''), 2000)
+              return
+            }
+            const node = t.nodes[nodeId]
+            // 先从旧父/roots 里摘掉
+            unlinkFromParent(t, nodeId)
+            const rx = t.roots.indexOf(nodeId)
+            if (rx >= 0) t.roots.splice(rx, 1)
+            // 挂到新父下面
+            node.parent = newParentId
+            const target = t.nodes[newParentId]
+            if (target.children.indexOf(nodeId) === -1) target.children.push(nodeId)
+            target.collapsed = false
+            t.updatedAt = Date.now()
+            ok = true
+          }, { label: '修改父节点' })
+          if (ok) {
+            setError('已改挂到新的父节点下')
+            setTimeout(() => setError(''), 1800)
+          }
+          return ok
         },
         [commit],
       )
@@ -1915,7 +2202,7 @@ window.__ModuleLoader__.load({
       /** 选中节点整棵子树复制（或剪切）到内存剪贴板。 */
       const copySubtree = useCallback(
         (id, cut) => {
-          const t = docRef.current ? getTree(docRef.current) : null
+          const t = STORE.doc ? getTree(STORE.doc) : null
           if (!t || !t.nodes[id]) return
           // 每次都重新生成 id：同一份内容粘多次，每次都是独立副本。
           const idMap = new Map()
@@ -2029,7 +2316,7 @@ window.__ModuleLoader__.load({
           if (pasted) {
             setSel(pasted)
             setError(
-              '已粘贴到「' + (getTree(docRef.current) || {}).name + '」' +
+              '已粘贴到「' + (getTree(STORE.doc) || {}).name + '」' +
               (bundle.cut ? '（剪切）' : ''),
             )
             setTimeout(() => setError(''), 2000)
@@ -2283,6 +2570,31 @@ window.__ModuleLoader__.load({
             return
           }
 
+          // ★ Escape 必须放在最前面：它的作用不依赖「有没有选中节点」。
+          // （之前放在 `if (!sel) return` 之后，导致全屏时没选中节点就退不出来）
+          if (event.key === 'Escape') {
+            if (menu) {
+              event.preventDefault()
+              setMenu(null)
+              return
+            }
+            if (expanded) {
+              event.preventDefault()
+              setExpanded(false)
+              return
+            }
+            if (linking) {
+              event.preventDefault()
+              setLinking(null)
+              return
+            }
+            if (sel) {
+              event.preventDefault()
+              setSel(null)
+            }
+            return
+          }
+
           if (!sel || !tree) return
           const node = tree.nodes[sel]
           if (!node) return
@@ -2313,13 +2625,6 @@ window.__ModuleLoader__.load({
             toggleDone(sel)
             return
           }
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            if (menu) setMenu(null)
-            else if (expanded) setExpanded(false)
-            else setSel(null)
-            return
-          }
           if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
             event.preventDefault()
             if (node.parent) setFocus(node.parent)
@@ -2340,6 +2645,7 @@ window.__ModuleLoader__.load({
         [
           clip, createChild, createSibling, editing, expanded, menu, pasteSubtree,
           removeNode, sel, setFocus, toggleDone, tree, undo, copySubtree,
+          linking, setExpanded, setMenu, setLinking, setSel,
         ],
       )
 
@@ -2392,6 +2698,8 @@ window.__ModuleLoader__.load({
         : []
 
       const edges = []
+      // 每条连线上悬浮出来的「断开」按钮的坐标（用来渲染 .wt-edge-cut）
+      const edgeCuts = []
       if (tree) {
         for (const node of Object.values(tree.nodes)) {
           const p = posOf(node.id)
@@ -2401,12 +2709,18 @@ window.__ModuleLoader__.load({
             if (!c) continue
             const onPath = selectedPath.has(node.id) && selectedPath.has(childId)
             let d
+            // 连线中点：用来摆「断开」按钮
+            let mx
+            let my
             if (c.y >= p.y + p.h / 2) {
               const y1 = p.y + p.h / 2
               const y2 = c.y - c.h / 2
               const mid = (y1 + y2) / 2
               d = 'M ' + p.x + ' ' + y1 + ' C ' + p.x + ' ' + mid + ', ' + c.x + ' ' + mid +
                 ', ' + c.x + ' ' + y2
+              // 三次贝塞尔的 t=0.5 点
+              mx = (p.x + 3 * p.x + 3 * c.x + c.x) / 8
+              my = (y1 + 3 * mid + 3 * mid + y2) / 8
             } else {
               // 子节点被拖到父节点上方或侧面：改成横向连接
               const x1 = c.x >= p.x ? p.x + p.w / 2 : p.x - p.w / 2
@@ -2414,6 +2728,8 @@ window.__ModuleLoader__.load({
               const mid = (x1 + x2) / 2
               d = 'M ' + x1 + ' ' + p.y + ' C ' + mid + ' ' + p.y + ', ' + mid + ' ' +
                 c.y + ', ' + x2 + ' ' + c.y
+              mx = (x1 + 3 * mid + 3 * mid + x2) / 8
+              my = (p.y + 3 * p.y + 3 * c.y + c.y) / 8
             }
             edges.push(
               h('path', {
@@ -2422,6 +2738,7 @@ window.__ModuleLoader__.load({
                 d,
               }),
             )
+            edgeCuts.push({ parentId: node.id, childId, x: mx, y: my })
           }
         }
       }
@@ -2462,6 +2779,15 @@ window.__ModuleLoader__.load({
                   if (canvasRef.current) canvasRef.current.focus()
                   if (menuRef.current) setMenu(null)
                   if (editing && editing !== node.id) setEditing(null)
+                  // 连线模式：点某个节点 = 把之前按 ^ 的那个节点挂到它下面
+                  if (linking) {
+                    if (linking.nodeId !== node.id) {
+                      reparent(linking.nodeId, node.id)
+                    }
+                    setLinking(null)
+                    event.preventDefault()
+                    return
+                  }
                   if (sel !== node.id) setFocus(node.id)
                   beginDrag(event, node)
                 },
@@ -2485,6 +2811,33 @@ window.__ModuleLoader__.load({
                     },
                   })
                 : h('span', { className: 'wt-label' }, label || '（空）'),
+              // 「改父节点」按钮：节点正上方悬浮的 ^，点了进入连线模式
+              !isEditing
+                ? h(
+                    'span',
+                    {
+                      className:
+                        'wt-reparent' +
+                        (linking && linking.nodeId === node.id ? ' active' : ''),
+                      'data-tip': '改父节点：点这里再点一个新父节点（相当于连一条新线）',
+                      onMouseDown: (event) => {
+                        event.stopPropagation()
+                        event.preventDefault()
+                        if (clickTimer.current) {
+                          clearTimeout(clickTimer.current)
+                          clickTimer.current = null
+                        }
+                        if (linking && linking.nodeId === node.id) {
+                          setLinking(null)
+                          return
+                        }
+                        setLinking({ nodeId: node.id })
+                        setError('点你想挂上去的新父节点（Esc 取消）')
+                      },
+                    },
+                    '^',
+                  )
+                : null,
               // 折叠按钮：有下级才出现，位置在节点正下方（跟 ＋ / × 一组悬浮件）。
               // 折叠状态常显，一眼看得出这里有东西被收起来了。
               !isEditing && node.children.length
@@ -2492,7 +2845,7 @@ window.__ModuleLoader__.load({
                     'span',
                     {
                       className: 'wt-fold',
-                      title: folded
+                      'data-tip': folded
                         ? '展开 ' + countDescendants(tree, node.id) + ' 个下级'
                         : '折叠下级（右键菜单里也有）',
                       onMouseDown: (event) => {
@@ -2507,7 +2860,7 @@ window.__ModuleLoader__.load({
               !isEditing && node.children.length && folded
                 ? h(
                     'span',
-                    { className: 'wt-fold-cnt', title: '有 ' + countDescendants(tree, node.id) + ' 个下级被折叠' },
+                    { className: 'wt-fold-cnt', 'data-tip': '有 ' + countDescendants(tree, node.id) + ' 个下级被折叠' },
                     countDescendants(tree, node.id),
                   )
                 : null,
@@ -2542,7 +2895,7 @@ window.__ModuleLoader__.load({
                     'span',
                     {
                       className: 'wt-add',
-                      title: '新建下级（Tab）',
+                      'data-tip': '新建下级（Tab）',
                       onMouseDown: (event) => {
                         event.stopPropagation()
                         event.preventDefault()
@@ -2557,7 +2910,7 @@ window.__ModuleLoader__.load({
                     'span',
                     {
                       className: 'wt-del',
-                      title: '删除这个节点（右键菜单里也有）',
+                      'data-tip': '删除这个节点（右键菜单里也有）',
                       onMouseDown: (event) => {
                         event.stopPropagation()
                         event.preventDefault()
@@ -2590,6 +2943,10 @@ window.__ModuleLoader__.load({
         else if (action === 'fold') toggleFold(id)
         else if (action === 'extract') extractSubtree(id)
         else if (action === 'detach') detachSubtree(id)
+        else if (action === 'startLink') {
+          setLinking({ nodeId: id })
+          setError('点你想挂上去的新父节点（Esc 取消）')
+        }
         else if (action === 'delete') removeNode(id)
       }
 
@@ -2671,7 +3028,7 @@ window.__ModuleLoader__.load({
                       'data-tree': t.id,
                       'data-id': t.id,
                       className: 'wt-menu-item wt-tree-row' + (isCurrent ? ' current' : ''),
-                      title: t.name + (t.mirror ? '（与另一棵树同步）' : '') + '　右键可重命名/删除/调整层级',
+                      'data-tip': t.name + (t.mirror ? '（与另一棵树同步）' : '') + '　右键可重命名/删除/调整层级',
                       onContextMenu: (event) => {
                         event.preventDefault()
                         event.stopPropagation()
@@ -2691,7 +3048,7 @@ window.__ModuleLoader__.load({
                     // 缩进
                     h('span', { className: 'wt-tree-indent', style: { width: row.depth * 14 } }),
                     h('span', { className: 'wt-menu-name' }, t.name),
-                    t.mirror ? h('span', { className: 'wt-tree-badge', title: '与源树同步' }, '⇄') : null,
+                    t.mirror ? h('span', { className: 'wt-tree-badge', 'data-tip': '与源树同步' }, '⇄') : null,
                     isCurrent ? h('span', { className: 'key' }, '✓') : null,
                   )
                 }),
@@ -2760,7 +3117,7 @@ window.__ModuleLoader__.load({
                       '',
                       false,
                       '',
-                      { 'data-id': target.id, title: '复制它的全部节点到当前树，源树保留' },
+                      { 'data-id': target.id, 'data-tip': '复制它的全部节点到当前树，源树保留' },
                     )
                   : null,
                 menuRow('deleteTree', '删除这棵工作树', '', true, '', { 'data-id': target.id }),
@@ -2916,7 +3273,7 @@ window.__ModuleLoader__.load({
               '',
               false,
               '',
-              { 'data-id': menuNode.id, title: '原树保留，两边内容以后互相同步；坐标各自独立' },
+              { 'data-id': menuNode.id, 'data-tip': '原树保留，两边内容以后互相同步；坐标各自独立' },
             ),
             menuNode.parent
               ? menuRow(
@@ -2925,10 +3282,19 @@ window.__ModuleLoader__.load({
                   '',
                   false,
                   '',
-                  { 'data-id': menuNode.id, title: '不断数据，只断开与父节点的连接' },
+                  { 'data-id': menuNode.id, 'data-tip': '不断数据，只断开与父节点的连接' },
                 )
               : null,
             h('div', { className: 'wt-menu-sep' }),
+            // 改父节点：进入连线模式（也可以直接点节点上方那个 ^）
+            menuRow(
+              'startLink',
+              '改父节点…（点这里再点新父节点）',
+              '',
+              false,
+              '',
+              { 'data-id': menuNode.id, 'data-tip': '选好后点任意一个节点，就挂到它下面' },
+            ),
             menuRow(
               'delete',
               menuNode.children.length ? '删除（含下级）' : '删除节点',
@@ -2940,7 +3306,7 @@ window.__ModuleLoader__.load({
 
       const panel = h(
         'div',
-        { className: 'wt-root' + (expanded ? ' wt-full' : '') },
+        { className: 'wt-root' + (expanded ? ' wt-full' : '') + (linking ? ' wt-linking' : '') },
         h('style', null, CSS),
         h(
           'div',
@@ -2958,7 +3324,7 @@ window.__ModuleLoader__.load({
                 {
                   className: 'wt-proj',
                   type: 'button',
-                  title: '切换项目',
+                  'data-tip': '切换工作树（右键某一行可以重命名/删除/调整层级）',
                   onMouseDown: (event) => {
                     event.preventDefault()
                     event.stopPropagation()
@@ -2972,7 +3338,7 @@ window.__ModuleLoader__.load({
                 },
                 h('span', { className: 'wt-proj-name' }, tree ? tree.name : '（无项目）'),
                 tree && tree.mirror
-                  ? h('span', { className: 'wt-tree-badge', title: '与源树互相同步' }, '⇄')
+                  ? h('span', { className: 'wt-tree-badge', 'data-tip': '与源树互相同步' }, '⇄')
                   : null,
                 h('span', { className: 'wt-caret' }, '▾'),
               ),
@@ -2980,7 +3346,7 @@ window.__ModuleLoader__.load({
             'button',
             {
               className: 'wt-btn icon',
-              title: '新建工作树（顶层）',
+              'data-tip': '新建工作树（顶层）',
               onClick: () => addProject(),
             },
             '＋',
@@ -2989,7 +3355,7 @@ window.__ModuleLoader__.load({
             'button',
             {
               className: 'wt-btn icon',
-              title: '重命名当前工作树',
+              'data-tip': '重命名当前工作树',
               disabled: renaming || !tree,
               onClick: () => setRenaming(true),
             },
@@ -2999,7 +3365,7 @@ window.__ModuleLoader__.load({
             'button',
             {
               className: 'wt-btn icon',
-              title: '撤销（Ctrl+Z）' + (undoDepth ? ' · 可撤销 ' + undoDepth + ' 步' : ' · 无可撤销'),
+              'data-tip': '撤销（Ctrl+Z）' + (undoDepth ? ' · 可撤销 ' + undoDepth + ' 步' : ' · 无可撤销'),
               disabled: undoDepth === 0,
               onClick: undo,
             },
@@ -3009,35 +3375,48 @@ window.__ModuleLoader__.load({
             'button',
             {
               className: 'wt-btn primary',
-              title: '新建节点（Enter）',
+              'data-tip': '新建节点（Enter）',
               onClick: () => createSibling(sel),
             },
             '＋',
           ),
-          h('button', { className: 'wt-btn icon', title: '缩小', onClick: () => zoomCenter(1 / 1.2) }, '−'),
+          h('button', { className: 'wt-btn icon', 'data-tip': '缩小', onClick: () => zoomCenter(1 / 1.2) }, '−'),
           h('span', { className: 'wt-zoom' }, zoomPct + '%'),
-          h('button', { className: 'wt-btn icon', title: '放大', onClick: () => zoomCenter(1.2) }, '＋'),
-          h('button', { className: 'wt-btn icon', title: '铺满画面', onClick: fitAll }, '⤢'),
+          h('button', { className: 'wt-btn icon', 'data-tip': '放大', onClick: () => zoomCenter(1.2) }, '＋'),
+          h('button', { className: 'wt-btn icon', 'data-tip': '铺满画面', onClick: fitAll }, '⤢'),
           h(
             'button',
-            { className: 'wt-btn icon', title: '重新自动排版（会覆盖手动摆放）', onClick: relayout },
+            { className: 'wt-btn icon', 'data-tip': '重新自动排版（会覆盖手动摆放）', onClick: relayout },
             '⇉',
           ),
           h(
             'button',
             {
               className: 'wt-btn icon',
-              title: expanded ? '退出全屏（Esc）' : '全屏展开',
+              'data-tip': expanded ? '退出全屏（Esc）' : '全屏展开（Esc 退出）',
               onClick: () => setExpanded(!expanded),
             },
             expanded ? '⤡' : '⛶',
           ),
+          // 全屏时给一个明确的「退出全屏」文字按钮 ——
+          // 工具栏那个图标在全屏后可能看不明白，这个有字，一定找得到。
+          expanded
+            ? h(
+                'button',
+                {
+                  className: 'wt-btn primary wt-exit-full',
+                  'data-tip': '退出全屏（Esc）',
+                  onClick: () => setExpanded(false),
+                },
+                '退出全屏',
+              )
+            : null,
         ),
         conflict
           ? h(
               'div',
               { className: 'wt-banner' },
-              h('span', { style: { flex: 1 } }, '另一处改过，本次没保存'),
+              h('span', { style: { flex: 1 } }, '另一个窗口改过这份数据，本次没保存'),
               h('button', { className: 'wt-btn', onClick: () => void load() }, '载入最新'),
             )
           : null,
@@ -3053,7 +3432,7 @@ window.__ModuleLoader__.load({
                 'button',
                 {
                   className: 'wt-btn',
-                  title: '粘到当前树的顶层',
+                  'data-tip': '粘到当前树的顶层',
                   onMouseDown: (event) => {
                     event.preventDefault()
                     event.stopPropagation()
@@ -3066,7 +3445,7 @@ window.__ModuleLoader__.load({
                 'button',
                 {
                   className: 'wt-btn icon',
-                  title: '清空剪贴板',
+                  'data-tip': '清空剪贴板',
                   onMouseDown: (event) => {
                     event.preventDefault()
                     event.stopPropagation()
@@ -3119,8 +3498,74 @@ window.__ModuleLoader__.load({
                       style: { transform: 'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.k + ')' },
                     },
                     h('svg', { className: 'wt-edges' }, edges),
+                    // 连线上的「断开」按钮：默认隐藏，鼠标靠近连线（或悬停按钮）才浮现。
+                    // 用 hoverEdge 记录当前悬停的是哪条线。
+                    edgeCuts.map((cut) =>
+                      h(
+                        'span',
+                        {
+                          key: 'cut:' + cut.parentId + '>' + cut.childId,
+                          className:
+                            'wt-edge-cut' +
+                            (hoverEdge &&
+                            hoverEdge.parentId === cut.parentId &&
+                            hoverEdge.childId === cut.childId
+                              ? ' show'
+                              : ''),
+                          style: { left: cut.x - 9, top: cut.y - 9 },
+                          'data-tip': '断开这条父子关系（点错可以 Ctrl+Z 撤销）',
+                          onMouseDown: (event) => {
+                            event.stopPropagation()
+                            event.preventDefault()
+                            cutEdge(cut.parentId, cut.childId)
+                          },
+                          // 从按钮移开就取消高亮
+                          onMouseLeave: () => setHoverEdge(null),
+                        },
+                        '×',
+                      ),
+                    ),
+                    // 连线的「热区」：一条很粗的透明线，鼠标靠近就能带出断开按钮。
+                    // 这样不用精确指到 1.4px 的细线上。
+                    edgeCuts.map((cut) =>
+                      h('span', {
+                        key: 'hit:' + cut.parentId + '>' + cut.childId,
+                        className: 'wt-edge-hit',
+                        style: { left: cut.x - 22, top: cut.y - 22 },
+                        onMouseEnter: () =>
+                          setHoverEdge({ parentId: cut.parentId, childId: cut.childId }),
+                        onMouseLeave: () =>
+                          setHoverEdge((prev) =>
+                            prev &&
+                            prev.parentId === cut.parentId &&
+                            prev.childId === cut.childId
+                              ? null
+                              : prev,
+                          ),
+                      }),
+                    ),
                     nodes,
                   ),
+          // 全屏时左下角给一条提示，兜底「怎么退出」
+          expanded
+            ? h(
+                'div',
+                { className: 'wt-full-hint' },
+                h('span', null, '全屏模式'),
+                h(
+                  'button',
+                  {
+                    className: 'wt-btn primary',
+                    onMouseDown: (event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setExpanded(false)
+                    },
+                  },
+                  '退出全屏（Esc）',
+                ),
+              )
+            : null,
         ),
         h(
           'div',
@@ -3131,7 +3576,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             {
-              title:
+              'data-tip':
                 '单击节点切换完成 · 拖动移动 · 右键菜单 · Tab 下级 · Enter 同级 · ' +
                 '双击改名 · Ctrl+C/X/V 复制剪切粘贴 · Ctrl+Z 撤销 · 滚轮缩放',
             },
@@ -3142,7 +3587,7 @@ window.__ModuleLoader__.load({
                 'button',
                 {
                   className: 'wt-btn icon',
-                  title: '撤销（Ctrl+Z）· 可撤销 ' + undoDepth + ' 步',
+                  'data-tip': '撤销（Ctrl+Z）· 可撤销 ' + undoDepth + ' 步',
                   style: { width: 20, height: 18, fontSize: 12 },
                   onClick: undo,
                 },
@@ -3212,6 +3657,12 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'sidebarRightTabs'],
       apply(ctx) {
         __ctx = ctx
+        // 自绘提示框只装一次（模块级去重），负责所有 data-tip 元素
+        try {
+          installTipDelegation()
+        } catch (err) {
+          console.warn('[dsh-work-tree] tooltip 初始化失败:', err)
+        }
         try {
           console.info('[dsh-work-tree] client ready — 右侧栏「工作树」面板已注册')
         } catch {}

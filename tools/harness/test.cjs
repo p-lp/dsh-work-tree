@@ -812,6 +812,369 @@ function check(ok, msg) {
     check(merged && merged.parentTreeId === 't1', '被合并的树归到了当前树的分级下')
   }
 
+  // 这一组用一个干净的内存数据重来，前面的测试把树改得太乱了
+  const reloadFresh = async () => {
+    await page.evaluate(() => {
+      const mem = window.__mem__
+      mem.doc = {
+        schemaVersion: 1,
+        activeTreeId: 'r1',
+        trees: [{
+          id: 'r1', name: '重置树', roots: ['q1'], stack: [], updatedAt: Date.now(),
+          nodes: {
+            q1: { id:'q1', parent:null, children:['q2','q3'], text:'重置根', done:false, x:300, y:80 },
+            q2: { id:'q2', parent:'q1', children:[], text:'甲', done:false, x:160, y:200 },
+            q3: { id:'q3', parent:'q1', children:[], text:'乙', done:false, x:440, y:200 },
+          },
+        }],
+      }
+      mem.rev += 1
+    })
+    await mount()
+    await sleep(900)
+  }
+
+  console.log('\n=== 20. 全屏展开与退出 ===')
+  await reloadFresh()
+  // 点全屏按钮
+  const fullBtn = await page.evaluate(() => {
+    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
+    const el = btns.find((b) => b.textContent.trim() === '⛶')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  check(!!fullBtn, '工具栏有全屏按钮 ⛶')
+  if (fullBtn) {
+    await page.mouse.click(fullBtn.x, fullBtn.y)
+    await sleep(500)
+    const isFull = await page.evaluate(() => {
+      const root = document.querySelector('.wt-root')
+      return root ? root.className.indexOf('wt-full') !== -1 : false
+    })
+    check(isFull, '点击后进入全屏')
+
+    // 全屏时必须能看见明确写字的「退出全屏」按钮
+    const exitBtn = await page.evaluate(() => {
+      const el = document.querySelector('.wt-exit-full') || document.querySelector('.wt-full-hint .wt-btn')
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: el.textContent, visible: r.width > 0 && r.height > 0 }
+    })
+    check(!!exitBtn && exitBtn.visible, '全屏时出现文字「退出全屏」按钮')
+    check(exitBtn && exitBtn.text.indexOf('退出全屏') !== -1, '按钮上有「退出全屏」字样（' + (exitBtn ? exitBtn.text : '?') + '）')
+
+    // 点它应该退出
+    if (exitBtn) {
+      await page.mouse.click(exitBtn.x, exitBtn.y)
+      await sleep(500)
+      const stillFull = await page.evaluate(() => {
+        const root = document.querySelector('.wt-root')
+        return root ? root.className.indexOf('wt-full') !== -1 : false
+      })
+      check(!stillFull, '点「退出全屏」后成功退出')
+    }
+
+    // 再进一次，用 Esc 退出（即使没有选中任何节点）
+    await page.mouse.click(fullBtn.x, fullBtn.y)
+    await sleep(400)
+    await page.evaluate(() => { if (document.activeElement) document.activeElement.blur() })
+    await page.keyboard.press('Escape')
+    await sleep(500)
+    const afterEsc = await page.evaluate(() => {
+      const root = document.querySelector('.wt-root')
+      return root ? root.className.indexOf('wt-full') !== -1 : false
+    })
+    check(!afterEsc, '没选中节点时按 Esc 也能退出全屏')
+  }
+
+  console.log('\n=== 21. 自绘 tooltip（不再是原生黑框） ===')
+  const tipInfo = await page.evaluate(() => {
+    // 工具栏按钮应该都改成了 data-tip，没有原生 title
+    const btns = Array.from(document.querySelectorAll('.wt-top .wt-btn'))
+    const withTitle = btns.filter((b) => b.hasAttribute('title')).length
+    const withTip = btns.filter((b) => b.hasAttribute('data-tip')).length
+    return { total: btns.length, withTitle, withTip }
+  })
+  check(tipInfo.withTitle === 0, '工具栏按钮不再用原生 title（' + tipInfo.withTitle + ' 个残留）')
+  check(tipInfo.withTip >= 6, '工具栏按钮都改用 data-tip（' + tipInfo.withTip + '/' + tipInfo.total + '）')
+
+  // 悬停应该真的画出提示框
+  const hoverBtn = await page.evaluate(() => {
+    // 明确挑工具栏里的按钮，别挑到菜单行
+    const el = document.querySelector('.wt-top .wt-btn[data-tip]')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, tip: el.getAttribute('data-tip') }
+  })
+  if (hoverBtn) {
+    // 先把鼠标挪开，确保从「没有提示框」的状态开始
+    await page.mouse.move(5, 500)
+    await sleep(400)
+    await page.mouse.move(hoverBtn.x, hoverBtn.y)
+    await sleep(700)
+    const tipShown = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('.wt-tip'))
+      // 可能有多个残留节点，取真正可见的那个
+      const visible = els.filter((e) => {
+        const cs = getComputedStyle(e)
+        return cs.display !== 'none' && cs.visibility !== 'hidden'
+      })
+      if (!visible.length) return null
+      const el = visible[visible.length - 1]
+      const cs = getComputedStyle(el)
+      const r = el.getBoundingClientRect()
+      return {
+        text: el.textContent,
+        display: cs.display,
+        visibility: cs.visibility,
+        w: r.width, h: r.height,
+        left: r.left, top: r.top,
+        bg: cs.backgroundColor,
+        zIndex: cs.zIndex,
+      }
+    })
+    check(!!tipShown, '悬停后生成了自绘提示框')
+    check(tipShown && tipShown.w > 10 && tipShown.h > 10,
+      '提示框尺寸正常（' + (tipShown ? tipShown.w.toFixed(0) + '×' + tipShown.h.toFixed(0) : '?') + '）')
+    check(tipShown && tipShown.text && tipShown.text.length > 0,
+      '提示框里有文字（' + (tipShown ? tipShown.text : '?') + '）')
+    check(tipShown && tipShown.text === hoverBtn.tip, '提示框内容就是按钮的 data-tip')
+    check(tipShown && tipShown.left >= 0 && tipShown.top >= 0, '提示框定位在屏幕内')
+    check(tipShown && Number(tipShown.zIndex) > 1000, '提示框在最上层（z-index ' + (tipShown ? tipShown.zIndex : '?') + '）')
+    check(tipShown && tipShown.bg && tipShown.bg !== 'rgba(0, 0, 0, 0)',
+      '提示框背景不透明（' + (tipShown ? tipShown.bg : '?') + '）')
+    // 移开后应该消失
+    await page.mouse.move(5, 500)
+    await sleep(400)
+    const gone = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('.wt-tip'))
+      const visible = els.filter((e) => {
+        const cs = getComputedStyle(e)
+        return cs.display !== 'none' && cs.visibility !== 'hidden'
+      })
+      return visible.length
+    })
+    check(gone === 0, '鼠标移开后提示框消失（残留 ' + gone + ' 个）')
+  }
+
+  console.log('\n=== 22. 连线上悬浮 × 断开父子关系 ===')
+  await reloadFresh()
+  // 先测量连线断开热区的位置
+  const hitPos = await page.evaluate(() => {
+    const hits = document.querySelectorAll('.wt-edge-hit')
+    if (!hits.length) return null
+    const r = hits[0].getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, count: hits.length }
+  })
+  check(!!hitPos && hitPos.count === 2, '每条连线都有一个 hover 热区（' + (hitPos ? hitPos.count : '?') + ' 条线）')
+  if (hitPos) {
+    // 悬停前：断开按钮应该是隐藏的
+    const before = await page.evaluate(() => {
+      const cuts = Array.from(document.querySelectorAll('.wt-edge-cut'))
+      return { total: cuts.length, shown: cuts.filter((c) => c.className.indexOf('show') !== -1).length }
+    })
+    check(before.total === 2 && before.shown === 0, '默认不显示断开按钮（避免误点）')
+
+    await page.mouse.move(hitPos.x, hitPos.y)
+    await sleep(400)
+    const after = await page.evaluate(() => {
+      const cuts = Array.from(document.querySelectorAll('.wt-edge-cut'))
+      const shown = cuts.filter((c) => c.className.indexOf('show') !== -1)
+      if (!shown.length) return { shown: 0, box: null }
+      const r = shown[0].getBoundingClientRect()
+      return { shown: shown.length, box: { x: r.x + r.width / 2, y: r.y + r.height / 2 } }
+    })
+    check(after.shown === 1, '悬停到连线上，浮出 1 个断开按钮')
+
+    if (after.box) {
+      const beforeCut = (await state()).activeTree.nodes.length
+      await page.mouse.click(after.box.x, after.box.y)
+      await sleep(700)
+      const st22 = await state()
+      // 断开后 q2/q3 应该至少有一个变成根
+      const roots = st22.activeTree.roots
+      check(roots.length > 1, '断开后顶层节点变多（roots: ' + roots.join(',') + '）')
+      check(st22.activeTree.nodes.length === beforeCut, '断开不删数据（还是 ' + beforeCut + ' 个节点）')
+    }
+  }
+
+  console.log('\n=== 23. 节点上方 ^ 改父节点 ===')
+  await reloadFresh()
+  // 悬停节点让 ^ 出现
+  const n2box = await nodeBox(1)
+  await page.mouse.move(n2box.x, n2box.y)
+  await sleep(350)
+  const reparentBtn = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    // 找「乙」那个节点（x 更靠右的）
+    const el = nodes.find((n) => (n.textContent || '').indexOf('乙') !== -1)
+    if (!el) return null
+    const b = el.querySelector('.wt-reparent')
+    if (!b) return null
+    const r = b.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: b.textContent }
+  })
+  check(!!reparentBtn, '节点上方有 ^ 改父节点按钮')
+  check(reparentBtn && reparentBtn.text === '^', '按钮符号是 ^')
+
+  if (reparentBtn) {
+    // 先确认「乙」当前父是 q1
+    const stBefore = await state()
+    const yi = stBefore.activeTree.nodes.find((n) => n.text === '乙')
+    check(yi && yi.parent === 'q1', '「乙」初始父节点是 q1')
+
+    // 点 ^ 进入连线模式
+    await page.mouse.click(reparentBtn.x, reparentBtn.y)
+    await sleep(400)
+    const linkingOn = await page.evaluate(() => {
+      const root = document.querySelector('.wt-root')
+      return root ? root.className.indexOf('wt-linking') !== -1 : false
+    })
+    check(linkingOn, '点击 ^ 后进入连线模式（节点加虚线提示）')
+
+    // 点「甲」，把「乙」挂到「甲」下面
+    const jiaBox = await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.wt-node'))
+      const el = nodes.find((n) => (n.textContent || '').indexOf('甲') !== -1)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (jiaBox) {
+      await page.mouse.click(jiaBox.x, jiaBox.y)
+      await sleep(800)
+      const stAfter = await state()
+      const yi2 = stAfter.activeTree.nodes.find((n) => n.text === '乙')
+      check(yi2 && yi2.parent === 'q2', '「乙」的父节点改成了「甲」（实得 ' + (yi2 ? yi2.parent : '?') + '）')
+      const jia2 = stAfter.activeTree.nodes.find((n) => n.text === '甲')
+      check(jia2 && jia2.children.indexOf('q3') !== -1, '「甲」的 children 里有「乙」')
+      check(stAfter.activeTree.nodes.length === 3, '改父节点不丢数据（还是 3 个）')
+      // 连线模式应该自动退出
+      const stillLinking = await page.evaluate(() => {
+        const root = document.querySelector('.wt-root')
+        return root ? root.className.indexOf('wt-linking') !== -1 : false
+      })
+      check(!stillLinking, '挂好之后自动退出连线模式')
+    }
+  }
+
+  console.log('\n=== 24. 改父节点：不能挂到自己的子孙下面（防成环） ===')
+  await reloadFresh()
+  // 把「甲」挂到它自己下面是不可能的，试挂到「根」下（根是它的父，合法）
+  const st24 = await state()
+  const genBefore = st24.activeTree.nodes.find((n) => n.text === '重置根')
+  check(genBefore && genBefore.children.length === 2, '重置根有 2 个子节点')
+  // 用右键菜单的「改父节点」入口，把根节点自己挂到「甲」下（应被拒绝）
+  const rootBox = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('.wt-node'))
+    const el = nodes.find((n) => (n.textContent || '').indexOf('重置根') !== -1)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  if (rootBox) {
+    await page.mouse.move(rootBox.x, rootBox.y)
+    await sleep(300)
+    const rootReparent = await page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.wt-node'))
+      const el = nodes.find((n) => (n.textContent || '').indexOf('重置根') !== -1)
+      const b = el && el.querySelector('.wt-reparent')
+      if (!b) return null
+      const r = b.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (rootReparent) {
+      await page.mouse.click(rootReparent.x, rootReparent.y)
+      await sleep(350)
+      const jia = await page.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('.wt-node'))
+        const el = nodes.find((n) => (n.textContent || '').indexOf('甲') !== -1)
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+      })
+      if (jia) {
+        await page.mouse.click(jia.x, jia.y)
+        await sleep(700)
+        const st24b = await state()
+        const gen = st24b.activeTree.nodes.find((n) => n.text === '重置根')
+        check(gen && gen.parent === null, '拒绝把根节点挂到自己的子节点下（父仍为 null）')
+        check(st24b.activeTree.nodes.length === 3, '拒绝时数据不变')
+      }
+    }
+  }
+
+  console.log('\n=== 25. 不同"对话"打开的面板共享同一份数据（全局单例） ===')
+  await reloadFresh()
+  // 在同一页面里再挂一个面板实例，模拟「另一个对话打开工作树」
+  await page.evaluate(() => {
+    const host2 = document.createElement('div')
+    host2.id = 'box2'
+    host2.style.cssText = 'width:520px;height:420px;border:1px solid #333;overflow:hidden'
+    document.body.appendChild(host2)
+    const root2 = window.ReactDOM.createRoot(host2)
+    root2.render(window.React.createElement(window.__COMPONENT__))
+    window.__root2__ = root2
+  })
+  await sleep(1000)
+  const twoPanels = await page.evaluate(() => ({
+    panels: document.querySelectorAll('.wt-root').length,
+    nodesInBox1: document.querySelectorAll('#box .wt-node').length,
+    nodesInBox2: document.querySelectorAll('#box2 .wt-node').length,
+  }))
+  check(twoPanels.panels === 2, '页面上同时有两个面板实例（模拟两个对话）')
+  check(twoPanels.nodesInBox1 === 3 && twoPanels.nodesInBox2 === 3,
+    '两个面板显示同一份数据（' + twoPanels.nodesInBox1 + ' / ' + twoPanels.nodesInBox2 + ' 个节点）')
+
+  // 在面板 2 里改一个节点，面板 1 应该跟着变（说明共享同一份 doc）
+  const editIn2 = await page.evaluate(() => {
+    const nodes = Array.from(document.querySelectorAll('#box2 .wt-node'))
+    const el = nodes.find((n) => (n.textContent || '').indexOf('甲') !== -1)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  if (editIn2) {
+    await page.mouse.click(editIn2.x, editIn2.y, { button: 'right' })
+    await sleep(400)
+    // 右键菜单里选「编辑文字」
+    const editItem = await page.evaluate(() => {
+      const el = document.querySelector('.wt-menu-item[data-act="edit"]')
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })
+    if (editItem) {
+      await page.mouse.click(editItem.x, editItem.y)
+      await sleep(500)
+      await page.keyboard.down('Control')
+      await page.keyboard.press('KeyA')
+      await page.keyboard.up('Control')
+      await page.keyboard.type('面板二改的')
+      await page.keyboard.press('Enter')
+      await sleep(900)
+      const sync = await page.evaluate(() => {
+        const b1 = document.querySelectorAll('#box .wt-node').length
+        const texts1 = Array.from(document.querySelectorAll('#box .wt-node')).map((n) => n.textContent)
+        const texts2 = Array.from(document.querySelectorAll('#box2 .wt-node')).map((n) => n.textContent)
+        return { b1, texts1: texts1.join('|'), texts2: texts2.join('|'),
+                 memText: Object.values(window.__mem__.doc.trees[0].nodes).map((n) => n.text).join('|') }
+      })
+      check(sync.texts2.indexOf('面板二改的') !== -1, '面板 2 里改成功了')
+      check(sync.texts1.indexOf('面板二改的') !== -1,
+        '面板 1 立刻跟着变（说明共享同一份 doc，不是各存各的）')
+      check(sync.memText.indexOf('面板二改的') !== -1, '数据确实写进同一份 doc')
+    }
+  }
+
+  // 关键：两个面板各自保存不应该互相撞版本（409）
+  const savedOk = await page.evaluate(() => {
+    const logs = window.__LOG__ || []
+    return { saves: logs.length, conflicts: logs.filter((l) => String(l).indexOf('409') !== -1).length }
+  })
+  check(savedOk.conflicts === 0, '两个面板共存时没有版本冲突（409 次数 ' + savedOk.conflicts + '）')
+
   const final = await state()
   console.log('\n=== 结果 ===')
   const allErr = pageErrors.concat(final.errors)

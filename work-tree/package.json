@@ -1,10 +1,26 @@
 {
   "name": "dsh-work-tree",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "手工维护的项目工作树：一条主线往下长，分心就地开枝，随时知道自己刚才在做什么。",
+  "description": "DSH 插件：右侧栏停靠的手工工作树。节点自由摆放，子树双向同步，支持工作树分级与跨树搬运。不读对话，数据全在本地。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "work-tree",
+    "mindmap",
+    "todo",
+    "outline"
+  ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/p-lp/dsh-work-tree.git"
+  },
+  "homepage": "https://github.com/p-lp/dsh-work-tree#readme",
+  "bugs": {
+    "url": "https://github.com/p-lp/dsh-work-tree/issues"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",
